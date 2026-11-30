@@ -13,8 +13,8 @@ class CenterAlign(Node):
     def __init__(self):
         super().__init__('center_align')
 
-        self.period = 0.05
-        self.timeout = 0.5
+        self.period = 0.05   # 50 ms마다 목표각 갱신
+        self.timeout = 0.5  # 마커와 관절 상태의 수신 타임아웃
 
         self.enabled = self.declare_parameter('enabled', True).value
         self.direction = self.declare_parameter('direction', -1).value
@@ -28,13 +28,13 @@ class CenterAlign(Node):
             'camera_info_topic', '/camera/camera_info'
         ).value
 
-        if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
-            raise ValueError('command_angle_mode must be continuous, unsigned or signed')
         if self.direction not in (-1, 1):
             raise ValueError('direction must be -1 or 1')
+        if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
+            raise ValueError('command_angle_mode must be continuous, unsigned or signed')
         for name in ('kp', 'max_velocity', 'deadband_px'):
             value = getattr(self, name)
-            if not math.isfinite(value) or value <= 0.0:
+            if not math.isfinite(value) or value <= 0:
                 raise ValueError(f'{name} must be finite and positive')
 
         self.camera = None
@@ -44,20 +44,28 @@ class CenterAlign(Node):
 
         self.q1_start = None
         self.last_raw_q2 = None
-        self.q2 = None          # 회전 경계를 이어 붙인 현재 각도
-        self.q2_target = None   # 내부 목표각도 같은 기준으로 누적
+        self.q2 = None
+        self.q2_target = None
 
+        self.create_subscription(
+            Pose, '/aruco/poses', self.marker_cb, qos_profile_sensor_data
+        )
         self.create_subscription(
             CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data
         )
         self.create_subscription(
-            Pose, '/aruco/poses', self.marker_cb, qos_profile_sensor_data
+            XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data
         )
-        self.create_subscription(XYpos, '/robot_state', self.robot_cb, 10)
         self.publisher = self.create_publisher(CMD, '/des_value', 10)
         self.create_timer(self.period, self.control)
 
+        self.get_logger().info(
+            f'center_align started | enabled={self.enabled} | '
+            f'command_angle_mode={self.angle_mode}'
+        )
+
     def camera_cb(self, msg):
+        # 정류 영상의 투영 행렬에서 가로 방향 보정값을 읽어요.
         fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
         if (
             msg.width <= 0
@@ -65,10 +73,10 @@ class CenterAlign(Node):
             or not all(math.isfinite(v) for v in (fx, cx, tx))
         ):
             self.camera = None
-            self.q2_target = None
             return
 
-        self.camera = (fx, cx, tx, (msg.width - 1) / 2.0)
+        center_x = (msg.width - 1) / 2.0
+        self.camera = (fx, cx, tx, center_x)
 
     def marker_cb(self, msg):
         x, z = msg.position.x, msg.position.z
@@ -94,7 +102,7 @@ class CenterAlign(Node):
             self.q1_start = q1
             self.q2 = raw_q2
         else:
-            # 예: 359° → 1°는 +2°, 1° → 359°는 -2°
+            # 센서값이 359°에서 1°로 넘어가면 +2°로 계산해요.
             delta = math.remainder(raw_q2 - self.last_raw_q2, math.tau)
             self.q2 += delta
 
@@ -104,70 +112,80 @@ class CenterAlign(Node):
         self.last_raw_q2 = raw_q2
         self.state_time = now
 
-    def format_command_angle(self, angle):
+    def command_angle(self, angle):
         if self.angle_mode == 'unsigned':
-            return angle % math.tau                 # [0, 2π)
+            return angle % math.tau
         if self.angle_mode == 'signed':
-            return (angle + math.pi) % math.tau - math.pi  # [-π, π)
-        return angle                                # 누적 각도
+            return (angle + math.pi) % math.tau - math.pi
+        return angle
+
+    def tracking_error(self):
+        x, z = self.marker
+
+        if self.camera is None:
+            # CameraInfo가 없을 때는 카메라 정면을 기준으로 추적해요.
+            error = math.atan2(x, z)
+            centered = abs(error) <= math.radians(1.0)
+            return error, centered, 'pose', f'{math.degrees(error):+.2f} deg'
+
+        fx, cx, tx, center_x = self.camera
+        image_x = cx + (fx * x + tx) / z
+        pixel_error = image_x - center_x
+        if not math.isfinite(pixel_error):
+            return None, False, 'pixel', 'invalid'
+
+        error = math.atan2(image_x - cx, fx) - math.atan2(center_x - cx, fx)
+        centered = abs(pixel_error) <= self.deadband_px
+        return error, centered, 'pixel', f'{pixel_error:+.1f} px'
 
     def control(self):
         now = time.monotonic()
+
         if self.state_time is None or now - self.state_time >= self.timeout:
             self.q2_target = None
             self.get_logger().warn(
-                'Waiting for fresh /robot_state', throttle_duration_sec=1.0
+                'Waiting for fresh /robot_state',
+                throttle_duration_sec=1.0,
             )
             return
 
-        pixel_error = None
-        angle_error = 0.0
+        target = self.q2
+        error_text = 'n/a'
 
-        if self.camera is None:
-            status = 'waiting_camera_info'
-        elif self.marker is None or now - self.marker_time >= self.timeout:
+        if self.marker is None or now - self.marker_time >= self.timeout:
+            self.q2_target = None
             status = 'marker_lost'
         else:
-            fx, cx, tx, center_x = self.camera
-            x, z = self.marker
-            image_x = cx + (fx * x + tx) / z
-            pixel_error = image_x - center_x
+            error, centered, source, error_text = self.tracking_error()
 
-            if not math.isfinite(pixel_error):
+            if error is None:
+                self.q2_target = None
                 status = 'invalid_projection'
-            elif abs(pixel_error) <= self.deadband_px:
-                status = 'centered'
+            elif centered:
+                self.q2_target = None
+                status = f'centered_{source}'
             else:
-                status = 'tracking'
-                angle_error = (
-                    math.atan2(image_x - cx, fx)
-                    - math.atan2(center_x - cx, fx)
-                )
+                if self.q2_target is None:
+                    self.q2_target = self.q2
 
-        if status == 'tracking':
-            if self.q2_target is None:
-                self.q2_target = self.q2
+                velocity = self.direction * self.kp * error
+                velocity = max(-self.max_velocity, min(velocity, self.max_velocity))
 
-            velocity = self.direction * self.kp * angle_error
-            velocity = max(-self.max_velocity, min(velocity, self.max_velocity))
-            self.q2_target += velocity * self.period
-            target = self.q2_target
-        else:
-            self.q2_target = None
-            target = self.q2
+                self.q2_target += velocity * self.period
+                target = self.q2_target
+                status = f'tracking_{source}'
 
-        q2_command = self.format_command_angle(target)
+        q2_des = self.command_angle(target)
         if self.enabled:
             msg = CMD()
             msg.q1des = float(self.q1_start)
-            msg.q2des = float(q2_command)
+            msg.q2des = float(q2_des)
             self.publisher.publish(msg)
 
-        error_text = 'n/a' if pixel_error is None else f'{pixel_error:+.1f}px'
         self.get_logger().info(
             f'{status} | error={error_text} | '
-            f'q2={math.degrees(self.q2):.1f}deg | '
-            f'q2des={math.degrees(q2_command):.1f}deg',
+            f'q2={math.degrees(self.q2):.2f} deg | '
+            f'q2des={math.degrees(q2_des):.2f} deg',
             throttle_duration_sec=0.5,
         )
 
@@ -178,6 +196,8 @@ def main(args=None):
     try:
         node = CenterAlign()
         rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
     finally:
         if node is not None:
             node.destroy_node()

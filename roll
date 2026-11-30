@@ -1,0 +1,311 @@
+import math
+import time
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import Pose
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo
+from twolink_msgs.msg import CMD, XYpos
+
+
+# 실측한 기구 치수와 윗축 기준각
+L1 = 0.143                 # 아래축 중심 → 윗축 중심 (m)
+L2 = 0.115                 # 윗축 중심 → 카메라 렌즈 중심 (m)
+Q2_STRAIGHT = -0.03125476  # 팔을 일자로 폈을 때 qpos2 (rad)
+
+
+def observation_jacobian(bend, marker, projection_shift):
+    """두 관절의 회전이 마커의 좌우 각도와 거리에 미치는 영향."""
+    x, y, z = marker
+
+    # 각 배열의 첫 번째 값은 아래축, 두 번째 값은 윗축에 대응
+    right = np.array([L1 * math.cos(bend) + L2, L2])
+    forward = np.array([L1 * math.sin(bend), 0.0])
+
+    # 카메라가 움직일 때 카메라에서 관측되는 마커 좌표의 변화
+    dx = -right - z
+    dz = -forward + x
+
+    projected_x = x + projection_shift
+    angle_row = (
+        (z * dx - projected_x * dz)
+        / (projected_x**2 + z**2)
+    )
+
+    distance = math.hypot(x, y, z)
+    distance_row = -(x * right + z * forward) / distance
+
+    return np.vstack((angle_row, distance_row))
+
+
+class CenterAlign(Node):
+    def __init__(self):
+        super().__init__('center_align')
+
+        self.period = 0.01  # 10ms, 100Hz
+        self.timeout = 0.5
+
+        self.enabled = self.declare_parameter('enabled', True).value
+        self.target_distance = self.declare_parameter(
+            'target_distance', 0.70
+        ).value
+        self.kp = self.declare_parameter('kp', 2.0).value
+        self.distance_kp = self.declare_parameter('distance_kp', 0.8).value
+        self.max_velocity = self.declare_parameter('max_velocity', 0.4).value
+        self.max_acceleration = self.declare_parameter(
+            'max_acceleration', 2.0
+        ).value
+        self.deadband_px = self.declare_parameter('deadband_px', 2.0).value
+        self.angle_mode = self.declare_parameter(
+            'command_angle_mode', 'continuous'
+        ).value
+        camera_topic = self.declare_parameter(
+            'camera_info_topic', '/camera/camera_info'
+        ).value
+
+        if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
+            raise ValueError('Invalid command_angle_mode')
+        for name in (
+            'target_distance', 'kp', 'distance_kp',
+            'max_velocity', 'max_acceleration', 'deadband_px',
+        ):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f'{name} must be finite and positive')
+
+        self.camera = None
+        self.marker = None
+        self.marker_time = None
+        self.state_time = None
+        self.q = None
+        self.last_raw = None
+        self.last_tick = time.monotonic()
+        self.reset_tracking()
+
+        marker_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
+        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, marker_qos)
+        self.create_subscription(
+            CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data
+        )
+        self.create_subscription(
+            XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data
+        )
+        self.publisher = self.create_publisher(CMD, '/des_value', 10)
+        self.create_timer(self.period, self.control)
+
+        self.get_logger().info(
+            f'center_align started | target={self.target_distance:.2f} m | '
+            f'enabled={self.enabled}'
+        )
+
+    def reset_tracking(self):
+        self.target = None
+        self.velocity = np.zeros(2)
+        self.centered = False
+        self.at_distance = False
+        self.holding = False
+
+    def camera_cb(self, msg):
+        fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
+        if (
+            msg.width <= 0
+            or fx <= 0
+            or not all(math.isfinite(v) for v in (fx, cx, tx))
+        ):
+            self.camera = None
+            return
+
+        center_x = (msg.width - 1) / 2.0
+        self.camera = (fx, cx, tx, center_x)
+
+    def marker_cb(self, msg):
+        x, y, z = msg.position.x, msg.position.y, msg.position.z
+        if not all(math.isfinite(v) for v in (x, y, z)) or z <= 0:
+            self.marker = None
+            self.reset_tracking()
+            return
+
+        now = time.monotonic()
+        if self.marker_time is None or now - self.marker_time >= self.timeout:
+            self.reset_tracking()
+
+        self.marker = (x, y, z)
+        self.marker_time = now
+
+    def robot_cb(self, msg):
+        raw = np.array([msg.qpos1, msg.qpos2], dtype=float)
+        if not np.isfinite(raw).all():
+            return
+
+        now = time.monotonic()
+        if self.last_raw is None:
+            self.q = raw.copy()
+            self.get_logger().info(
+                f'시작 각도 | 아래축={math.degrees(raw[0]):.2f}도 | '
+                f'윗축={math.degrees(raw[1]):.2f}도'
+            )
+        else:
+            # 센서가 359도에서 1도로 넘어가도 +2도로 이어서 계산
+            delta = (raw - self.last_raw + math.pi) % math.tau - math.pi
+            self.q += delta
+
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
+
+        self.last_raw = raw
+        self.state_time = now
+
+    def command_angle(self, angle):
+        if self.angle_mode == 'unsigned':
+            return angle % math.tau
+        if self.angle_mode == 'signed':
+            return (angle + math.pi) % math.tau - math.pi
+        return angle
+
+    def tracking_error(self):
+        x, _, z = self.marker
+        scale = 1.5 if self.centered else 1.0
+
+        if self.camera is None:
+            # 카메라 보정값이 없으면 카메라 정면을 기준으로 추적
+            angle = math.atan2(x, z)
+            centered = abs(angle) <= math.radians(0.4 * scale)
+            return angle, centered, 'pose', f'{math.degrees(angle):+.2f} deg'
+
+        fx, cx, tx, center_x = self.camera
+        image_x = cx + (fx * x + tx) / z
+        pixel_error = image_x - center_x
+
+        if not math.isfinite(pixel_error):
+            return None, False, 'pixel', 'invalid'
+
+        angle = math.atan2(image_x - cx, fx) - math.atan2(center_x - cx, fx)
+        centered = abs(pixel_error) <= self.deadband_px * scale
+        return angle, centered, 'pixel', f'{pixel_error:+.1f} px'
+
+    def hold(self):
+        # 정지하는 순간의 실제 두 관절각을 목표로 유지
+        if not self.holding:
+            self.target = self.q.copy()
+        self.velocity.fill(0.0)
+        self.holding = True
+
+    def track(self, angle, distance_error, dt):
+        self.holding = False
+
+        if self.target is None:
+            self.target = self.q.copy()
+
+        bend = self.q[1] - Q2_STRAIGHT
+        shift = self.camera[2] / self.camera[0] if self.camera else 0.0
+        jacobian = observation_jacobian(bend, self.marker, shift)
+
+        # 중앙에 있어도 거리가 틀리면 거리 보정은 계속 진행
+        rates = np.array([
+            0.0 if self.centered else -self.kp * angle,
+            0.0 if self.at_distance else -self.distance_kp * distance_error,
+        ])
+
+        # 감쇠 최소제곱법으로 아래축/윗축의 목표 속도를 계산
+        damping = 0.025
+        desired = jacobian.T @ np.linalg.solve(
+            jacobian @ jacobian.T + damping**2 * np.eye(2),
+            rates,
+        )
+
+        # 두 축 속도의 비율을 유지하면서 최대 속도 제한
+        desired /= max(1.0, np.max(np.abs(desired)) / self.max_velocity)
+
+        # 출발하거나 방향을 바꿀 때 속도를 점진적으로 변경
+        change = desired - self.velocity
+        max_change = self.max_acceleration * dt
+        if max_change > 0:
+            self.velocity += change / max(
+                1.0, np.max(np.abs(change)) / max_change
+            )
+
+        # 모터가 뒤처질 때 목표각이 실제각보다 계속 앞서가는 것을 방지
+        lead = self.target + self.velocity * dt - self.q
+        self.target = self.q + np.clip(lead, -0.10, 0.10)
+
+    def control(self):
+        now = time.monotonic()
+        dt = min(now - self.last_tick, 2.0 * self.period)
+        self.last_tick = now
+
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
+            self.get_logger().warn(
+                'Waiting for fresh /robot_state',
+                throttle_duration_sec=1.0,
+            )
+            return
+
+        detail = ''
+
+        if self.marker is None or now - self.marker_time >= self.timeout:
+            self.centered = False
+            self.at_distance = False
+            self.hold()
+            status = 'marker_lost'
+        else:
+            angle, self.centered, source, error_text = self.tracking_error()
+
+            # 카메라 렌즈 중심에서 마커 중심까지의 3차원 직선거리
+            distance = math.hypot(*self.marker)
+            distance_error = distance - self.target_distance
+
+            # 70cm ±1cm 안에 도달하면 거리 보정 정지.
+            # 정지 후에는 오차가 1.5cm를 넘어야 거리 보정 재개.
+            distance_band = 0.015 if self.at_distance else 0.010
+            self.at_distance = abs(distance_error) <= distance_band
+
+            detail = f' | error={error_text} | distance={distance:.3f} m'
+
+            if angle is None:
+                self.hold()
+                status = 'invalid_projection'
+            elif self.centered and self.at_distance:
+                self.hold()
+                status = 'aligned'
+            else:
+                self.track(angle, distance_error, dt)
+                status = f'tracking_{source}'
+
+        q1_des = self.command_angle(self.target[0])
+        q2_des = self.command_angle(self.target[1])
+
+        if self.enabled:
+            msg = CMD()
+            msg.q1des = float(q1_des)
+            msg.q2des = float(q2_des)
+            self.publisher.publish(msg)
+
+        self.get_logger().info(
+            f'{status}{detail} | '
+            f'q1des={q1_des:.3f} rad | q2des={q2_des:.3f} rad',
+            throttle_duration_sec=0.5,
+        )
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = None
+    try:
+        node = CenterAlign()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

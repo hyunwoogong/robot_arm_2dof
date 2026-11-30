@@ -1,65 +1,64 @@
 import time
+
 import numpy as np
 import rclpy
-
-from rclpy.node import Node
 from geometry_msgs.msg import Pose
+from rclpy.node import Node
 from twolink_msgs.msg import CMD, XYpos
 
 
 class CenterAlign(Node):
-
     def __init__(self):
         super().__init__('center_align')
 
-        # 제어 파라미터
         self.kp = 0.5
         self.dt = 0.05
-        self.direction = -1
-        self.deadband = np.deg2rad(1)
+        self.deadband = np.deg2rad(1.0)
         self.max_velocity = 0.2
-        self.test_range = 0.1
+        self.timeout = 0.5
 
-        self.enabled = self.declare_parameter(
-            'enabled', True).value
+        self.enabled = self.declare_parameter('enabled', True).value
+        self.direction = self.declare_parameter('direction', -1).value
+        self.test_range = self.declare_parameter('test_range', 0.1).value
+
+        if self.direction not in (-1, 1):
+            raise ValueError('direction must be -1 or 1')
+        if not np.isfinite(self.test_range) or self.test_range <= 0.0:
+            raise ValueError('test_range must be finite and positive')
 
         self.marker = None
         self.q = None
         self.q_start = None
+        self.q2_target = None
         self.last_marker = 0.0
         self.last_state = 0.0
 
-        # Subscriber
-        self.create_subscription(
-            Pose, '/aruco/poses', self.marker_cb, 10)
-
-        self.create_subscription(
-            XYpos, '/robot_state', self.robot_cb, 10)
-
-        # Publisher
-        self.pub = self.create_publisher(
-            CMD, '/des_value', 10)
-
+        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, 10)
+        self.create_subscription(XYpos, '/robot_state', self.robot_cb, 10)
+        self.pub = self.create_publisher(CMD, '/des_value', 10)
         self.create_timer(self.dt, self.control)
 
     def marker_cb(self, msg):
         x = msg.position.x
         z = msg.position.z
 
-        if np.isfinite([x, z]).all() and z > 0:
-            self.marker = [x, z]
+        if np.isfinite([x, z]).all() and z > 0.0:
+            self.marker = (x, z)
             self.last_marker = time.monotonic()
         else:
             self.marker = None
 
     def robot_cb(self, msg):
-        q = np.array([msg.qpos1, msg.qpos2])
-
+        q = np.array([msg.qpos1, msg.qpos2], dtype=float)
         if not np.isfinite(q).all():
             return
 
+        now = time.monotonic()
+        if self.q is None or now - self.last_state >= self.timeout:
+            self.q2_target = None
+
         self.q = q
-        self.last_state = time.monotonic()
+        self.last_state = now
 
         if self.q_start is None:
             self.q_start = q.copy()
@@ -67,65 +66,80 @@ class CenterAlign(Node):
     def control(self):
         now = time.monotonic()
 
-        if self.q is None or now-self.last_state > 0.5:
+        if self.q is None or now - self.last_state >= self.timeout:
+            self.q2_target = None
+            self.get_logger().warn(
+                'Waiting for fresh /robot_state',
+                throttle_duration_sec=1.0,
+            )
             return
 
         q1, q2 = self.q
-        error = 0.0
+        lower = self.q_start[1] - self.test_range
+        upper = self.q_start[1] + self.test_range
 
-        # 중앙 정렬 오차
-        if self.marker is not None \
-                and now-self.last_marker < 0.5:
+        marker_fresh = (
+            self.marker is not None
+            and now - self.last_marker < self.timeout
+        )
+        error_text = 'unavailable'
 
+        if not marker_fresh:
+            self.q2_target = None
+            q1_des, q2_des = q1, q2
+            status = 'marker_lost'
+        else:
             x, z = self.marker
             error = np.arctan2(x, z)
+            error_text = f'{np.rad2deg(error):+.2f} deg'
+            q1_des = self.q_start[0]
 
-        # P 제어
-        if abs(error) < self.deadband:
-            error = 0.0
+            if abs(error) < self.deadband:
+                self.q2_target = None
+                q2_des = q2
+                status = 'centered'
+            else:
+                if self.q2_target is None:
+                    self.q2_target = q2
 
-        velocity = self.direction * self.kp * error
-
-        velocity = np.clip(
-            velocity,
-            -self.max_velocity,
-            self.max_velocity)
-
-        # 목표 관절각
-        q1_des = self.q_start[0]
-        q2_des = q2 + velocity * self.dt
-
-        # 상단 조인트 회전 범위 제한
-        q2_des = np.clip(
-            q2_des,
-            self.q_start[1] - self.test_range,
-            self.q_start[1] + self.test_range)
-
-        # 마커 소실 시 현재 관절각 유지
-        if self.marker is None or now-self.last_marker > 0.5:
-            q1_des, q2_des = self.q
-
-        msg = CMD()
-        msg.q1des = float(q1_des)
-        msg.q2des = float(q2_des)
+                velocity = np.clip(
+                    self.direction * self.kp * error,
+                    -self.max_velocity,
+                    self.max_velocity,
+                )
+                requested = self.q2_target + velocity * self.dt
+                self.q2_target = float(np.clip(requested, lower, upper))
+                q2_des = self.q2_target
+                status = (
+                    'range_limit'
+                    if requested <= lower or requested >= upper
+                    else 'tracking'
+                )
 
         if self.enabled:
+            msg = CMD()
+            msg.q1des = float(q1_des)
+            msg.q2des = float(q2_des)
             self.pub.publish(msg)
 
         self.get_logger().info(
-            f'Error: {np.rad2deg(error):.2f} deg | '
-            f'Q2des: {q2_des:.4f}',
-            throttle_duration_sec=0.5)
+            f'{status} | enabled={self.enabled} | error={error_text} | '
+            f'q2={q2:.5f} rad | q2_des={q2_des:.5f} rad | '
+            f'range=[{lower:.5f}, {upper:.5f}] rad',
+            throttle_duration_sec=0.5,
+        )
 
 
 def main(args=None):
     rclpy.init(args=args)
-    node = CenterAlign()
+    node = None
 
     try:
+        node = CenterAlign()
         rclpy.spin(node)
     finally:
-        node.destroy_node()
+        if node is not None:
+            node.destroy_node()
         rclpy.try_shutdown()
 
 

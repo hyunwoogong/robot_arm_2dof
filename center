@@ -11,7 +11,7 @@ class CenterAlign(Node):
     def __init__(self):
         super().__init__('center_align')
 
-        self.kp = 0.5
+        self.kp = 1.0
         self.dt = 0.05
         self.deadband = np.deg2rad(1.0)
         self.max_velocity = 0.2

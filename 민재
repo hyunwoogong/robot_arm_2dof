@@ -85,7 +85,7 @@ class MarkerFollower(Node):
         self.max_tracking_error = 0.12
 
         # EMA 필터 계수 (위상 지연 감소)
-        self.alpha = 0.75
+        self.alpha = 0.45
 
         # 센서 타임아웃
         self.timeout = 0.5

@@ -58,7 +58,7 @@ class MarkerFollower(Node):
         self.dt = 0.02
 
         # 중앙 정렬 허용 오차: 1도
-        self.deadband_angle = np.deg2rad(1.0)
+        self.deadband_angle = np.deg2rad(1.5)
 
         # 거리 허용 오차: 1cm
         self.deadband_depth = 0.01

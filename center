@@ -1,9 +1,11 @@
+import math
 import time
 
-import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo
 from twolink_msgs.msg import CMD, XYpos
 
 
@@ -11,62 +13,93 @@ class CenterAlign(Node):
     def __init__(self):
         super().__init__('center_align')
 
-        self.kp = 1.0
-        self.dt = 0.05
-        self.deadband = np.deg2rad(1.0)
-        self.max_velocity = 0.2
+        self.period = 0.05
         self.timeout = 0.5
 
         self.enabled = self.declare_parameter('enabled', True).value
         self.direction = self.declare_parameter('direction', -1).value
-        self.test_range = self.declare_parameter('test_range', 0.1).value
+        self.kp = self.declare_parameter('kp', 1.0).value
+        self.max_velocity = self.declare_parameter('max_velocity', 0.2).value
+        self.deadband_px = self.declare_parameter('deadband_px', 5.0).value
+        camera_info_topic = self.declare_parameter(
+            'camera_info_topic', '/camera/camera_info'
+        ).value
 
         if self.direction not in (-1, 1):
             raise ValueError('direction must be -1 or 1')
-        if not np.isfinite(self.test_range) or self.test_range <= 0.0:
-            raise ValueError('test_range must be finite and positive')
 
+        for name in ('kp', 'max_velocity', 'deadband_px'):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f'{name} must be finite and positive')
+
+        self.camera = None
         self.marker = None
-        self.q = None
-        self.q_start = None
+        self.marker_time = None
+        self.state_time = None
+        self.q1_start = None
+        self.q2 = None
         self.q2_target = None
-        self.last_marker = 0.0
-        self.last_state = 0.0
 
-        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, 10)
+        self.create_subscription(
+            CameraInfo, camera_info_topic, self.camera_cb, qos_profile_sensor_data
+        )
+        self.create_subscription(
+            Pose, '/aruco/poses', self.marker_cb, qos_profile_sensor_data
+        )
         self.create_subscription(XYpos, '/robot_state', self.robot_cb, 10)
-        self.pub = self.create_publisher(CMD, '/des_value', 10)
-        self.create_timer(self.dt, self.control)
+        self.publisher = self.create_publisher(CMD, '/des_value', 10)
+        self.create_timer(self.period, self.control)
+
+    def camera_cb(self, msg):
+        fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
+
+        if (
+            msg.width == 0
+            or fx <= 0.0
+            or not all(math.isfinite(value) for value in (fx, cx, tx))
+        ):
+            self.camera = None
+            self.q2_target = None
+            return
+
+        image_center = (msg.width - 1) / 2.0
+        self.camera = (fx, cx, tx, image_center)
 
     def marker_cb(self, msg):
         x = msg.position.x
         z = msg.position.z
 
-        if np.isfinite([x, z]).all() and z > 0.0:
-            self.marker = (x, z)
-            self.last_marker = time.monotonic()
-        else:
+        if not (math.isfinite(x) and math.isfinite(z) and z > 0.0):
             self.marker = None
-
-    def robot_cb(self, msg):
-        q = np.array([msg.qpos1, msg.qpos2], dtype=float)
-        if not np.isfinite(q).all():
+            self.q2_target = None
             return
 
         now = time.monotonic()
-        if self.q is None or now - self.last_state >= self.timeout:
+        if self.marker_time is None or now - self.marker_time >= self.timeout:
             self.q2_target = None
 
-        self.q = q
-        self.last_state = now
+        self.marker = (x, z)
+        self.marker_time = now
 
-        if self.q_start is None:
-            self.q_start = q.copy()
+    def robot_cb(self, msg):
+        q1, q2 = msg.qpos1, msg.qpos2
+        if not (math.isfinite(q1) and math.isfinite(q2)):
+            return
+
+        now = time.monotonic()
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.q2_target = None
+
+        if self.q1_start is None:
+            self.q1_start = q1
+
+        self.q2 = q2
+        self.state_time = now
 
     def control(self):
         now = time.monotonic()
-
-        if self.q is None or now - self.last_state >= self.timeout:
+        if self.state_time is None or now - self.state_time >= self.timeout:
             self.q2_target = None
             self.get_logger().warn(
                 'Waiting for fresh /robot_state',
@@ -74,58 +107,58 @@ class CenterAlign(Node):
             )
             return
 
-        q1, q2 = self.q
-        lower = self.q_start[1] - self.test_range
-        upper = self.q_start[1] + self.test_range
-
+        q2_des = self.q2
+        error_text = 'n/a'
         marker_fresh = (
             self.marker is not None
-            and now - self.last_marker < self.timeout
+            and now - self.marker_time < self.timeout
         )
-        error_text = 'unavailable'
 
-        if not marker_fresh:
+        if self.camera is None:
             self.q2_target = None
-            q1_des, q2_des = q1, q2
+            status = 'waiting_camera_info'
+        elif not marker_fresh:
+            self.q2_target = None
             status = 'marker_lost'
         else:
             x, z = self.marker
-            error = np.arctan2(x, z)
-            error_text = f'{np.rad2deg(error):+.2f} deg'
-            q1_des = self.q_start[0]
+            fx, cx, tx, image_center = self.camera
 
-            if abs(error) < self.deadband:
+            image_x = cx + (fx * x + tx) / z
+            pixel_error = image_x - image_center
+
+            if not math.isfinite(pixel_error):
                 self.q2_target = None
-                q2_des = q2
+                status = 'invalid_projection'
+            elif abs(pixel_error) <= self.deadband_px:
+                self.q2_target = None
+                error_text = f'{pixel_error:+.1f} px'
                 status = 'centered'
             else:
-                if self.q2_target is None:
-                    self.q2_target = q2
+                error_text = f'{pixel_error:+.1f} px'
+                marker_angle = math.atan2(image_x - cx, fx)
+                center_angle = math.atan2(image_center - cx, fx)
+                angle_error = marker_angle - center_angle
 
-                velocity = np.clip(
-                    self.direction * self.kp * error,
-                    -self.max_velocity,
-                    self.max_velocity,
-                )
-                requested = self.q2_target + velocity * self.dt
-                self.q2_target = float(np.clip(requested, lower, upper))
+                velocity = self.direction * self.kp * angle_error
+                velocity = max(-self.max_velocity, min(velocity, self.max_velocity))
+
+                if self.q2_target is None:
+                    self.q2_target = self.q2
+
+                self.q2_target += velocity * self.period
                 q2_des = self.q2_target
-                status = (
-                    'range_limit'
-                    if requested <= lower or requested >= upper
-                    else 'tracking'
-                )
+                status = 'tracking'
 
         if self.enabled:
-            msg = CMD()
-            msg.q1des = float(q1_des)
-            msg.q2des = float(q2_des)
-            self.pub.publish(msg)
+            command = CMD()
+            command.q1des = float(self.q1_start)
+            command.q2des = float(q2_des)
+            self.publisher.publish(command)
 
         self.get_logger().info(
-            f'{status} | enabled={self.enabled} | error={error_text} | '
-            f'q2={q2:.5f} rad | q2_des={q2_des:.5f} rad | '
-            f'range=[{lower:.5f}, {upper:.5f}] rad',
+            f'{status} | error={error_text} | '
+            f'q2={self.q2:.4f} rad | q2_des={q2_des:.4f} rad',
             throttle_duration_sec=0.5,
         )
 

@@ -94,7 +94,7 @@ class MarkerFollower(Node):
         self.max_sensor_skew = 0.35
 
         # Depth 측정 영역: 7x7
-        self.depth_roi = 3
+        self.depth_roi = 5
 
         # ==========================================
         # 2. 상태 변수

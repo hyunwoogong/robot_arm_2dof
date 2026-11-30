@@ -4,7 +4,7 @@ import time
 import rclpy
 from geometry_msgs.msg import Pose
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo
 from twolink_msgs.msg import CMD, XYpos
 
@@ -13,14 +13,17 @@ class CenterAlign(Node):
     def __init__(self):
         super().__init__('center_align')
 
-        self.period = 0.05   # 50 ms마다 목표각 갱신
-        self.timeout = 0.5  # 마커와 관절 상태의 수신 타임아웃
+        self.period = 0.01  # 제어 주기 10ms
+        self.timeout = 0.5
 
         self.enabled = self.declare_parameter('enabled', True).value
         self.direction = self.declare_parameter('direction', -1).value
-        self.kp = self.declare_parameter('kp', 1.0).value
-        self.max_velocity = self.declare_parameter('max_velocity', 0.2).value
-        self.deadband_px = self.declare_parameter('deadband_px', 5.0).value
+        self.kp = self.declare_parameter('kp', 2.0).value
+        self.max_velocity = self.declare_parameter('max_velocity', 0.4).value
+        self.max_acceleration = self.declare_parameter(
+            'max_acceleration', 2.0
+        ).value
+        self.deadband_px = self.declare_parameter('deadband_px', 2.0).value
         self.angle_mode = self.declare_parameter(
             'command_angle_mode', 'continuous'
         ).value
@@ -31,8 +34,10 @@ class CenterAlign(Node):
         if self.direction not in (-1, 1):
             raise ValueError('direction must be -1 or 1')
         if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
-            raise ValueError('command_angle_mode must be continuous, unsigned or signed')
-        for name in ('kp', 'max_velocity', 'deadband_px'):
+            raise ValueError(
+                'command_angle_mode must be continuous, unsigned or signed'
+            )
+        for name in ('kp', 'max_velocity', 'max_acceleration', 'deadband_px'):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f'{name} must be finite and positive')
@@ -42,14 +47,20 @@ class CenterAlign(Node):
         self.marker_time = None
         self.state_time = None
 
-        self.q1_start = None
-        self.last_raw_q2 = None
-        self.q2 = None
-        self.q2_target = None
+        self.q1_start = None       # 아래축 시작 각도
+        self.last_raw_q2 = None    # 직전에 받은 윗축 센서값
+        self.q2 = None             # 회전 경계를 이어 붙인 윗축 현재 각도
+        self.q2_target = None      # 윗축 목표각
+        self.velocity = 0.0
+        self.centered = False
+        self.last_tick = time.monotonic()
 
-        self.create_subscription(
-            Pose, '/aruco/poses', self.marker_cb, qos_profile_sensor_data
+        # 처리 대기 중인 마커 좌표는 가장 최근 값 하나만 보관
+        marker_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
         )
+        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, marker_qos)
         self.create_subscription(
             CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data
         )
@@ -64,8 +75,12 @@ class CenterAlign(Node):
             f'command_angle_mode={self.angle_mode}'
         )
 
+    def reset_tracking(self):
+        self.q2_target = None
+        self.velocity = 0.0
+        self.centered = False
+
     def camera_cb(self, msg):
-        # 정류 영상의 투영 행렬에서 가로 방향 보정값을 읽어요.
         fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
         if (
             msg.width <= 0
@@ -82,12 +97,12 @@ class CenterAlign(Node):
         x, z = msg.position.x, msg.position.z
         if not (math.isfinite(x) and math.isfinite(z) and z > 0.0):
             self.marker = None
-            self.q2_target = None
+            self.reset_tracking()
             return
 
         now = time.monotonic()
         if self.marker_time is None or now - self.marker_time >= self.timeout:
-            self.q2_target = None
+            self.reset_tracking()
 
         self.marker = (x, z)
         self.marker_time = now
@@ -101,13 +116,17 @@ class CenterAlign(Node):
         if self.last_raw_q2 is None:
             self.q1_start = q1
             self.q2 = raw_q2
+            self.get_logger().info(
+                f'시작 각도 | 아래축={math.degrees(q1):.2f}도 | '
+                f'윗축={math.degrees(raw_q2):.2f}도'
+            )
         else:
-            # 센서값이 359°에서 1°로 넘어가면 +2°로 계산해요.
+            # 예: 359도에서 1도로 넘어가면 +2도로 처리
             delta = math.remainder(raw_q2 - self.last_raw_q2, math.tau)
             self.q2 += delta
 
         if self.state_time is None or now - self.state_time >= self.timeout:
-            self.q2_target = None
+            self.reset_tracking()
 
         self.last_raw_q2 = raw_q2
         self.state_time = now
@@ -122,10 +141,12 @@ class CenterAlign(Node):
     def tracking_error(self):
         x, z = self.marker
 
+        # 이미 중앙에 있으면 재출발 기준을 조금 넓혀 떨림을 줄임
+        threshold_scale = 1.5 if self.centered else 1.0
+
         if self.camera is None:
-            # CameraInfo가 없을 때는 카메라 정면을 기준으로 추적해요.
             error = math.atan2(x, z)
-            centered = abs(error) <= math.radians(1.0)
+            centered = abs(error) <= math.radians(0.4 * threshold_scale)
             return error, centered, 'pose', f'{math.degrees(error):+.2f} deg'
 
         fx, cx, tx, center_x = self.camera
@@ -135,14 +156,16 @@ class CenterAlign(Node):
             return None, False, 'pixel', 'invalid'
 
         error = math.atan2(image_x - cx, fx) - math.atan2(center_x - cx, fx)
-        centered = abs(pixel_error) <= self.deadband_px
+        centered = abs(pixel_error) <= self.deadband_px * threshold_scale
         return error, centered, 'pixel', f'{pixel_error:+.1f} px'
 
     def control(self):
         now = time.monotonic()
+        dt = min(now - self.last_tick, 2.0 * self.period)
+        self.last_tick = now
 
         if self.state_time is None or now - self.state_time >= self.timeout:
-            self.q2_target = None
+            self.reset_tracking()
             self.get_logger().warn(
                 'Waiting for fresh /robot_state',
                 throttle_duration_sec=1.0,
@@ -153,29 +176,46 @@ class CenterAlign(Node):
         error_text = 'n/a'
 
         if self.marker is None or now - self.marker_time >= self.timeout:
-            self.q2_target = None
+            self.reset_tracking()
             status = 'marker_lost'
         else:
             error, centered, source, error_text = self.tracking_error()
 
             if error is None:
-                self.q2_target = None
+                self.reset_tracking()
                 status = 'invalid_projection'
+
             elif centered:
-                self.q2_target = None
+                # 중앙에 처음 도착한 순간의 윗축 각도를 유지
+                if not self.centered:
+                    self.q2_target = self.q2
+                self.centered = True
+                self.velocity = 0.0
+                target = self.q2_target
                 status = f'centered_{source}'
+
             else:
+                self.centered = False
                 if self.q2_target is None:
                     self.q2_target = self.q2
 
-                velocity = self.direction * self.kp * error
-                velocity = max(-self.max_velocity, min(velocity, self.max_velocity))
+                desired_velocity = self.direction * self.kp * error
+                desired_velocity = max(
+                    -self.max_velocity,
+                    min(desired_velocity, self.max_velocity),
+                )
 
-                self.q2_target += velocity * self.period
+                # 목표 속도까지 한 번에 뛰지 않도록 가속도 제한
+                max_change = self.max_acceleration * dt
+                change = desired_velocity - self.velocity
+                self.velocity += max(-max_change, min(change, max_change))
+
+                self.q2_target += self.velocity * dt
                 target = self.q2_target
                 status = f'tracking_{source}'
 
         q2_des = self.command_angle(target)
+
         if self.enabled:
             msg = CMD()
             msg.q1des = float(self.q1_start)

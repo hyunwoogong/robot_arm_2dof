@@ -1,678 +1,350 @@
+import math
 import time
+
 import numpy as np
 import rclpy
-
-from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-
-from cv_bridge import CvBridge
-from sensor_msgs.msg import Image, CameraInfo
 from geometry_msgs.msg import Pose
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo
 from twolink_msgs.msg import CMD, XYpos
 
 
-class MarkerFollower(Node):
+L1 = 0.143                 # 아래축 중심 → 윗축 중심 (m)
+L2 = 0.115                 # 윗축 중심 → 카메라 렌즈 중심 (m)
+Q2_STRAIGHT = -0.03125476  # 일자로 폈을 때 실제 qpos2 (rad)
 
+# 기구학에서는 위에서 본 시계 방향을 양수로 정의.
+# 실제 센서는 두 축 모두 시계 방향으로 돌리면 값이 감소.
+AXIS_SIGN = np.array([-1.0, -1.0])  # [아래축, 윗축]
+
+
+def observation_jacobian(q2_sensor, marker, projection_shift):
+    """센서 기준 관절 속도를 마커의 좌우 각속도와 거리 변화율로 변환."""
+    x, y, z = marker
+
+    # 센서에서 읽은 윗축 각도 → 기구학 기준의 굽힘 각도
+    bend = AXIS_SIGN[1] * (q2_sensor - Q2_STRAIGHT)
+
+    # 기구학 기준으로 각 관절을 돌릴 때 렌즈가 이동하는 방향
+    right = np.array([L1 * math.cos(bend) + L2, L2])
+    forward = np.array([L1 * math.sin(bend), 0.0])
+
+    # 카메라에서 관측되는 마커 좌표의 변화
+    dx = -right - z
+    dz = -forward + x
+
+    projected_x = x + projection_shift
+    angle_row = (
+        (z * dx - projected_x * dz)
+        / (projected_x**2 + z**2)
+    )
+
+    distance = math.hypot(x, y, z)
+    distance_row = -(x * right + z * forward) / distance
+
+    return np.vstack((angle_row, distance_row)) * AXIS_SIGN
+
+
+class CenterAlign(Node):
     def __init__(self):
-        super().__init__('marker_follower')
+        super().__init__('center_align')
 
-        # ==========================================
-        # 1. 제어 파라미터
-        # ==========================================
-
-        self.enabled = self.declare_parameter(
-            'enabled', False
-        ).value
-
-        self.target_z = self.declare_parameter(
-            'target_z', 0.4
-        ).value
-
-        # 거리 제어 활성화
-        self.depth_enabled = self.declare_parameter(
-            'depth_enabled', True
-        ).value
-
-        # 하단 모터 방향
-        # 0.0: 방향 미확인, 거리 제어 금지
-        # 1.0 또는 -1.0: 시험 후 설정
-        self.direction_q1 = self.declare_parameter(
-            'direction_q1', 0.0
-        ).value
-
-        # 기존 중앙 정렬 방향 유지
-        self.direction_q2 = -1.0
-
-        # 중앙 정렬 게인 (기존 0.5 -> 반응속도 개선)
-        self.kp_center = 1.3
-
-        # 거리 제어 게인 (기존 0.5 -> 반응속도 개선)
-        self.kp_depth = 1.0
-
-        # 하단 모터 회전 보상 계수
-        self.compensation = self.declare_parameter(
-            'compensation', 1.0
-        ).value
-
-        # 제어 주기: 50Hz
-        self.dt = 0.02
-
-        # 중앙 정렬 허용 오차: 1도
-        self.deadband_angle = np.deg2rad(1.5)
-
-        # 거리 허용 오차: 1cm
-        self.deadband_depth = 0.01
-
-        # 관절별 최대 속도 (rad/s)
-        self.max_velocity = np.array([
-            0.25,   # 하단 모터 (약 14.3 deg/s)
-            0.50    # 상단 모터 (약 28.6 deg/s)
-        ])
-
-        # 관절별 최대 가속도 (rad/s^2)
-        self.max_acceleration = np.array([
-            1.0,
-            2.0
-        ])
-
-        # 초기 자세 기준 이동 범위 (rad)
-        self.test_range = np.array([
-            1.0,
-            1.0
-        ])
-
-        # 목표각과 실제각 차이 제한 (모터 추종 지연 여유 확보)
-        self.max_tracking_error = 0.12
-
-        # EMA 필터 계수 (위상 지연 감소)
-        self.alpha = 0.45
-
-        # 센서 타임아웃
         self.timeout = 0.5
 
-        # 마커와 Depth 수신 시각 차이 허용치
-        self.max_sensor_skew = 0.5
+        # --- 제어 및 필터 파라미터 (실행 시 --ros-args -p 로 바로 튜닝 가능) ---
+        self.enabled = self.declare_parameter('enabled', True).value
+        self.period = self.declare_parameter('control_period', 0.02).value  # 기본 50Hz (기존 100Hz)
+        self.target_distance = self.declare_parameter('target_distance', 0.35).value
+        self.kp = self.declare_parameter('kp', 1.4).value
+        self.distance_kp = self.declare_parameter('distance_kp', 0.8).value
+        self.damping = self.declare_parameter('damping', 0.08).value
+        self.max_velocity = self.declare_parameter('max_velocity', 0.45).value
+        self.max_acceleration = self.declare_parameter('max_acceleration', 1.2).value
+        self.max_lead = self.declare_parameter('max_lead', 0.20).value
+        self.deadband_px = self.declare_parameter('deadband_px', 3.0).value
+        self.alpha_xy = self.declare_parameter('alpha_xy', 0.35).value  # x,y EMA 필터
+        self.alpha_z = self.declare_parameter('alpha_z', 0.15).value    # z(거리) EMA 필터
+        self.angle_mode = self.declare_parameter('command_angle_mode', 'continuous').value
+        camera_topic = self.declare_parameter('camera_info_topic', '/camera/camera_info').value
 
-        # Depth 측정 영역: 7x7
-        self.depth_roi = 5
+        if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
+            raise ValueError('Invalid command_angle_mode')
 
-        # ==========================================
-        # 2. 상태 변수
-        # ==========================================
+        for name in (
+            'period', 'target_distance', 'kp', 'distance_kp', 'damping',
+            'max_velocity', 'max_acceleration', 'max_lead', 'deadband_px',
+        ):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f'{name} must be finite and positive')
 
-        self.bridge = CvBridge()
+        for name in ('alpha_xy', 'alpha_z'):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not (0.0 < value <= 1.0):
+                raise ValueError(f'{name} must be in (0, 1]')
 
+        self.camera = None
         self.marker = None
-
-        self.depth_image = None
-        self.depth_encoding = None
-
-        self.camera_matrix = None
-        self.camera_size = None
-
-        self.filtered_angle = None
-        self.filtered_depth = None
+        self.marker_time = None
+        self.state_time = None
 
         self.q = None
-        self.q_start = None
-        self.q_des = None
+        self.last_raw = None
+        self.last_tick = time.monotonic()
+        self.reset_tracking()
 
+        marker_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
+        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, marker_qos)
+        self.create_subscription(
+            CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data
+        )
+        self.create_subscription(
+            XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data
+        )
+        self.publisher = self.create_publisher(CMD, '/des_value', 10)
+        self.create_timer(self.period, self.control)
+
+        self.get_logger().info(
+            f'center_align started | period={self.period:.3f} s | '
+            f'target={self.target_distance:.2f} m | enabled={self.enabled}'
+        )
+
+    def reset_tracking(self):
+        self.target = None
         self.velocity = np.zeros(2)
+        self.centered = False
+        self.at_distance = False
 
-        self.last_marker = 0.0
-        self.last_depth = 0.0
-        self.last_state = 0.0
+    def camera_cb(self, msg):
+        fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
+        if (
+            msg.width <= 0
+            or fx <= 0
+            or not all(math.isfinite(v) for v in (fx, cx, tx))
+        ):
+            self.camera = None
+            return
 
-        self.last_control = time.monotonic()
-        self.last_sample = None
-
-        self.active = False
-        self.hold = None
-        self.feedback_lost = False
-
-        # ==========================================
-        # 3. Subscriber
-        # ==========================================
-
-        self.create_subscription(
-            Pose,
-            '/aruco/poses',
-            self.marker_cb,
-            10
-        )
-
-        self.create_subscription(
-            XYpos,
-            '/robot_state',
-            self.robot_cb,
-            10
-        )
-
-        self.create_subscription(
-            Image,
-            '/camera/camera/aligned_depth_to_color/image_raw',
-            self.depth_cb,
-            qos_profile_sensor_data
-        )
-
-        self.create_subscription(
-            CameraInfo,
-            '/camera/camera/color/camera_info',
-            self.camera_info_cb,
-            qos_profile_sensor_data
-        )
-
-        # ==========================================
-        # 4. Publisher
-        # ==========================================
-
-        self.pub = self.create_publisher(
-            CMD,
-            '/des_value',
-            10
-        )
-
-        self.create_timer(
-            self.dt,
-            self.control
-        )
-
-        self.get_logger().info(
-            'Center + Depth Follower Started'
-        )
-
-        self.get_logger().info(
-            f'Enabled: {self.enabled} | '
-            f'Depth Enabled: {self.depth_enabled} | '
-            f'Target: {self.target_z:.2f} m | '
-            f'Q1 Direction: {self.direction_q1}'
-        )
-
-    # ==============================================
-    # 5. ArUco 마커 좌표 수신
-    # ==============================================
+        center_x = (msg.width - 1) / 2.0
+        self.camera = (fx, cx, tx, center_x)
 
     def marker_cb(self, msg):
-        position = np.array([
-            msg.position.x,
-            msg.position.y,
-            msg.position.z
-        ])
+        raw = (msg.position.x, msg.position.y, msg.position.z)
 
-        if (
-            not np.all(np.isfinite(position))
-            or position[2] <= 0
-        ):
-            self.marker = None
-            self.filtered_angle = None
+        # 모션 블러 등으로 1~2프레임 빈 좌표(z<=0)가 들어와도 즉시 급정지하지 않고 무시.
+        # 실제로 마커가 사라지면 control()의 timeout(0.5초)이 부드럽게 감속 정지시킴.
+        if not all(math.isfinite(v) for v in raw) or raw[2] <= 0.0:
             return
 
-        self.marker = position
-        self.last_marker = time.monotonic()
+        now = time.monotonic()
+        timed_out = (
+            self.marker_time is None
+            or now - self.marker_time >= self.timeout
+        )
 
-        x, _, z = position
-        angle = np.arctan2(x, z)
-
-        if self.filtered_angle is None:
-            self.filtered_angle = angle
+        if timed_out or self.marker is None:
+            self.marker = raw
         else:
-            self.filtered_angle = (
-                self.alpha * angle
-                + (1.0 - self.alpha) * self.filtered_angle
+            # EMA 저역통과 필터 (특히 노이즈가 큰 z축을 강하게 평활화)
+            ox, oy, oz = self.marker
+            self.marker = (
+                self.alpha_xy * raw[0] + (1.0 - self.alpha_xy) * ox,
+                self.alpha_xy * raw[1] + (1.0 - self.alpha_xy) * oy,
+                self.alpha_z * raw[2] + (1.0 - self.alpha_z) * oz,
             )
 
-    # ==============================================
-    # 6. Depth 영상 수신
-    # ==============================================
-
-    def depth_cb(self, msg):
-        try:
-            if msg.encoding not in ('16UC1', '32FC1'):
-                self.depth_image = None
-                return
-
-            self.depth_image = self.bridge.imgmsg_to_cv2(
-                msg,
-                desired_encoding='passthrough'
-            )
-            self.depth_encoding = msg.encoding
-            self.last_depth = time.monotonic()
-
-        except Exception as e:
-            self.depth_image = None
-            self.get_logger().warn(
-                f'Depth Error: {e}',
-                throttle_duration_sec=1.0
-            )
-
-    # ==============================================
-    # 7. 카메라 내부 파라미터 수신
-    # ==============================================
-
-    def camera_info_cb(self, msg):
-        if self.camera_matrix is not None:
-            return
-
-        matrix = np.array(
-            msg.k,
-            dtype=float
-        ).reshape(3, 3)
-
-        if matrix[0, 0] <= 0 or matrix[1, 1] <= 0:
-            return
-
-        self.camera_matrix = matrix
-        self.camera_size = (msg.width, msg.height)
-
-    # ==============================================
-    # 8. 실제 관절각 수신
-    # ==============================================
+        self.marker_time = now
 
     def robot_cb(self, msg):
-        q = np.array([
-            msg.qpos1,
-            msg.qpos2
-        ])
-
-        if not np.all(np.isfinite(q)):
+        raw = np.array([msg.qpos1, msg.qpos2], dtype=float)
+        if not np.isfinite(raw).all():
             return
 
-        self.q = q
-        self.last_state = time.monotonic()
-
-        if self.q_start is None:
-            self.q_start = q.copy()
-            self.q_des = q.copy()
-
+        now = time.monotonic()
+        if self.last_raw is None:
+            self.q = raw.copy()
             self.get_logger().info(
-                f'Initial Q1: {np.rad2deg(q[0]):.2f} deg | '
-                f'Initial Q2: {np.rad2deg(q[1]):.2f} deg'
+                f'시작 각도 | 아래축={math.degrees(raw[0]):.2f}도 | '
+                f'윗축={math.degrees(raw[1]):.2f}도'
+            )
+        else:
+            delta = (raw - self.last_raw + math.pi) % math.tau - math.pi
+            self.q += delta
+
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
+
+        self.last_raw = raw
+        self.state_time = now
+
+    def command_angle(self, angle):
+        if self.angle_mode == 'unsigned':
+            return angle % math.tau
+        if self.angle_mode == 'signed':
+            return (angle + math.pi) % math.tau - math.pi
+        return angle
+
+    def tracking_error(self):
+        x, _, z = self.marker
+        scale = 1.5 if self.centered else 1.0
+
+        if self.camera is None:
+            angle = math.atan2(x, z)
+            centered = abs(angle) <= math.radians(0.4 * scale)
+            return angle, centered, f'{math.degrees(angle):+.2f} deg'
+
+        fx, cx, tx, center_x = self.camera
+        image_x = cx + (fx * x + tx) / z
+        pixel_error = image_x - center_x
+
+        if not math.isfinite(pixel_error):
+            return None, False, 'invalid'
+
+        angle = math.atan2(image_x - cx, fx) - math.atan2(center_x - cx, fx)
+        centered = abs(pixel_error) <= self.deadband_px * scale
+        return angle, centered, f'{pixel_error:+.1f} px'
+
+    def brake(self, dt):
+        """속도를 0으로 급정지시키지 않고 가속도 제한 내에서 부드럽게 감속 정지."""
+        if self.target is None:
+            self.target = self.q.copy()
+
+        if not np.any(self.velocity):
+            return
+
+        max_change = self.max_acceleration * dt
+        change = -self.velocity
+        if max_change > 0.0:
+            scale = max(1.0, np.max(np.abs(change)) / max_change)
+            self.velocity += change / scale
+            if np.max(np.abs(self.velocity)) < 1e-4:
+                self.velocity.fill(0.0)
+        else:
+            self.velocity.fill(0.0)
+
+        lead = self.target + self.velocity * dt - self.q
+        self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
+
+    def track(self, angle_error, distance_error, dt):
+        if self.target is None:
+            self.target = self.q.copy()
+
+        shift = self.camera[2] / self.camera[0] if self.camera else 0.0
+        jacobian = observation_jacobian(self.q[1], self.marker, shift)
+
+        if self.at_distance:
+            # 거리가 이미 맞으면 '거리 변화=0'을 억지로 강제하지 않고 각도 행만 풀어
+            # 두 축이 서로 싸우지 않고 같은 방향으로 부드럽게 회전
+            j_ang = jacobian[0:1, :]
+            rate_ang = np.array([
+                0.0 if self.centered else -self.kp * angle_error
+            ])
+            desired_velocity = j_ang.T @ np.linalg.solve(
+                j_ang @ j_ang.T + self.damping**2 * np.eye(1),
+                rate_ang,
+            )
+        else:
+            # 거리 데드밴드(1cm) 초과분만 속도로 변환해 경계선에서의 속도 점프 제거
+            dist_eff = math.copysign(
+                max(0.0, abs(distance_error) - 0.010), distance_error
+            )
+            rates = np.array([
+                0.0 if self.centered else -self.kp * angle_error,
+                -self.distance_kp * dist_eff,
+            ])
+            desired_velocity = jacobian.T @ np.linalg.solve(
+                jacobian @ jacobian.T + self.damping**2 * np.eye(2),
+                rates,
             )
 
-    # ==============================================
-    # 9. 마커 중심의 실제 Depth 측정
-    # ==============================================
+        # 두 관절 속도 비율 유지하며 최대 속도 제한
+        speed_scale = max(
+            1.0, np.max(np.abs(desired_velocity)) / self.max_velocity
+        )
+        desired_velocity /= speed_scale
 
-    def get_marker_depth(self):
-        if (
-            self.marker is None
-            or self.depth_image is None
-            or self.camera_matrix is None
-        ):
-            return None
+        # 비율 유지 가속도 제한
+        change = desired_velocity - self.velocity
+        max_change = self.max_acceleration * dt
+        if max_change > 0.0:
+            accel_scale = max(1.0, np.max(np.abs(change)) / max_change)
+            self.velocity += change / accel_scale
 
-        x, y, z = self.marker
-        if z <= 0:
-            return None
-
-        # 3D 마커 좌표 -> 이미지 픽셀 (핀홀 모델 직접 투영)
-        fx = self.camera_matrix[0, 0]
-        fy = self.camera_matrix[1, 1]
-        cx = self.camera_matrix[0, 2]
-        cy = self.camera_matrix[1, 2]
-
-        u_float = fx * (x / z) + cx
-        v_float = fy * (y / z) + cy
-
-        if not np.all(np.isfinite([u_float, v_float])):
-            return None
-
-        u = int(round(u_float))
-        v = int(round(v_float))
-
-        height, width = self.depth_image.shape[:2]
-
-        if self.camera_size != (width, height):
-            return None
-
-        if not (0 <= u < width and 0 <= v < height):
-            return None
-
-        # 마커 중심 주변 7x7 영역
-        r = self.depth_roi
-        roi = self.depth_image[
-            max(0, v - r):min(height, v + r + 1),
-            max(0, u - r):min(width, u + r + 1)
-        ].astype(np.float64)
-
-        # mm -> m
-        if self.depth_encoding == '16UC1':
-            roi *= 0.001
-
-        # 유효한 거리 데이터만 사용
-        valid = roi[
-            np.isfinite(roi)
-            & (roi > 0.15)
-            & (roi < 3.0)
-        ]
-
-        if valid.size < 5:
-            return None
-
-        return float(np.median(valid))
-
-    # ==============================================
-    # 10. Depth 필터
-    # ==============================================
-
-    def update_depth(self, now):
-        if (
-            self.depth_image is None
-            or now - self.last_depth > self.timeout
-            or abs(self.last_marker - self.last_depth) > self.max_sensor_skew
-        ):
-            self.filtered_depth = None
-            self.last_sample = None
-            return False
-
-        sample = (self.last_marker, self.last_depth)
-
-        if sample != self.last_sample:
-            depth = self.get_marker_depth()
-            self.last_sample = sample
-
-            if depth is None:
-                self.filtered_depth = None
-                return False
-
-            if self.filtered_depth is None:
-                self.filtered_depth = depth
-            else:
-                self.filtered_depth = (
-                    self.alpha * depth
-                    + (1.0 - self.alpha) * self.filtered_depth
-                )
-
-        return self.filtered_depth is not None
-
-    # ==============================================
-    # 11. 로봇 명령 발행
-    # ==============================================
-
-    def publish_command(self, q_des):
-        if not self.enabled:
-            return
-
-        if not np.all(np.isfinite(q_des)):
-            return
-
-        msg = CMD()
-        msg.xdes = 0.0
-        msg.ydes = 0.0
-        msg.q1des = float(q_des[0])
-        msg.q2des = float(q_des[1])
-
-        self.pub.publish(msg)
-        self.active = True
-
-    # ==============================================
-    # 12. 현재 자세 유지
-    # ==============================================
-
-    def hold_position(self):
-        if self.q is None:
-            return
-
-        self.velocity[:] = 0.0
-        self.filtered_angle = None
-        self.filtered_depth = None
-        self.last_sample = None
-
-        if self.hold is None:
-            self.hold = self.q.copy()
-
-        self.q_des = self.hold.copy()
-
-        if self.active:
-            self.publish_command(self.q_des)
-
-    # ==============================================
-    # 13. 메인 제어 루프
-    # ==============================================
+        # 선행 오차 제한
+        lead = self.target + self.velocity * dt - self.q
+        self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
 
     def control(self):
         now = time.monotonic()
+        dt = min(now - self.last_tick, 2.0 * self.period)
+        self.last_tick = now
 
-        dt = np.clip(
-            now - self.last_control,
-            0.001,
-            0.05
-        )
-        self.last_control = now
-
-        # ------------------------------------------
-        # 로봇 데이터 확인
-        # ------------------------------------------
-
-        if self.q is None:
-            return
-
-        if now - self.last_state > self.timeout:
-            self.velocity[:] = 0.0
-            self.feedback_lost = True
-
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
             self.get_logger().warn(
-                'Robot feedback lost!',
-                throttle_duration_sec=1.0
+                'Waiting for fresh /robot_state',
+                throttle_duration_sec=1.0,
             )
             return
 
-        if self.feedback_lost:
-            self.q_des = self.q.copy()
-            self.velocity[:] = 0.0
-            self.hold = self.q.copy()
-            self.feedback_lost = False
-
-        # ------------------------------------------
-        # 마커 소실 확인
-        # ------------------------------------------
-
-        if (
-            self.marker is None
-            or self.filtered_angle is None
-            or now - self.last_marker > self.timeout
-        ):
-            self.hold_position()
-            self.get_logger().warn(
-                'Marker lost! Holding position.',
-                throttle_duration_sec=1.0
-            )
-            return
-
-        # ------------------------------------------
-        # 실제 Depth 및 하단 모터 방향 확인
-        # ------------------------------------------
-
-        depth_valid = self.update_depth(now)
-
-        if self.depth_enabled and self.direction_q1 not in (-1.0, 1.0):
-            self.hold_position()
-            self.get_logger().warn(
-                'Set direction_q1 to +1.0 or -1.0 after calibration.',
-                throttle_duration_sec=1.0
-            )
-            return
-
-        # 마커 재인식 시 현재 관절각부터 부드럽게 시작
-        if self.hold is not None:
-            self.q_des = self.q.copy()
-            self.velocity[:] = 0.0
-            self.hold = None
-
-        # ==========================================
-        # 14. 중앙 정렬 오차
-        # ==========================================
-
-        x, _, z_aruco = self.marker
-        angle_error = self.filtered_angle
-
-        if abs(angle_error) < self.deadband_angle:
-            angle_error = 0.0
-
-        v_center = (
-            self.direction_q2
-            * self.kp_center
-            * angle_error
-        )
-
-        # ==========================================
-        # 15. 거리 오차 (일시적 Depth 누락 시 Q1만 대기)
-        # ==========================================
-
-        depth_error = 0.0
-        v_depth = 0.0
-
-        if self.depth_enabled:
-            if depth_valid:
-                depth_error = self.filtered_depth - self.target_z
-
-                if abs(depth_error) < self.deadband_depth:
-                    depth_error = 0.0
-
-                v_depth = (
-                    self.direction_q1
-                    * self.kp_depth
-                    * depth_error
-                )
-            else:
-                self.get_logger().warn(
-                    'Depth temporarily invalid; holding Q1 while tracking center.',
-                    throttle_duration_sec=1.0
-                )
-
-        # ==========================================
-        # 16. 하단 모터 제어
-        # ==========================================
-
-        v1 = np.clip(
-            v_depth,
-            -self.max_velocity[0],
-            self.max_velocity[0]
-        )
-
-        # ==========================================
-        # 17. 상단 모터 제어 및 간섭 보상
-        # ==========================================
-
-        v2 = v_center - self.compensation * v1
-
-        desired_velocity = np.array([v1, v2])
-
-        # 두 관절 속도 비율 유지
-        ratio = np.max(
-            np.abs(desired_velocity) / self.max_velocity
-        )
-
-        if ratio > 1.0:
-            desired_velocity /= ratio
-
-        # ==========================================
-        # 18. 가속도 제한
-        # ==========================================
-
-        dv = desired_velocity - self.velocity
-        max_dv = self.max_acceleration * dt
-
-        ratio = np.max(np.abs(dv) / max_dv)
-
-        if ratio > 1.0:
-            dv /= ratio
-
-        self.velocity += dv
-
-        # ==========================================
-        # 19. 목표 관절각 누적
-        # ==========================================
-
-        if self.q_des is None:
-            self.q_des = self.q.copy()
-
-        next_q = self.q_des + self.velocity * dt
-
-        # 중앙 정렬 단독 모드
-        if not self.depth_enabled:
-            next_q[0] = self.q_start[0]
-            self.velocity[0] = 0.0
-
-        # ==========================================
-        # 20. 관절 안전 범위
-        # ==========================================
-
-        workspace_lower = self.q_start - self.test_range
-        workspace_upper = self.q_start + self.test_range
-
-        tracking_lower = self.q - self.max_tracking_error
-        tracking_upper = self.q + self.max_tracking_error
-
-        lower = np.maximum(tracking_lower, workspace_lower)
-        upper = np.minimum(tracking_upper, workspace_upper)
-
-        if np.any(lower > upper):
-            self.hold_position()
-            self.get_logger().warn(
-                'Joint outside tracking range!',
-                throttle_duration_sec=1.0
-            )
-            return
-
-        self.q_des = np.clip(next_q, lower, upper)
-
-        # 하드웨어 작업 반경(test_range) 한계에 닿았을 때만 해당 축 속도 초기화
-        hit_workspace_limit = (
-            (self.q_des <= workspace_lower + 1e-8) & (self.velocity < 0)
-        ) | (
-            (self.q_des >= workspace_upper - 1e-8) & (self.velocity > 0)
-        )
-        self.velocity[hit_workspace_limit] = 0.0
-
-        if np.any(hit_workspace_limit):
-            self.get_logger().warn(
-                'Joint workspace limit reached!',
-                throttle_duration_sec=1.0
-            )
-
-        # ==========================================
-        # 21. 명령 발행
-        # ==========================================
-
-        self.publish_command(self.q_des)
-
-        # ==========================================
-        # 22. 디버깅 로그
-        # ==========================================
-
-        if depth_valid:
-            depth_text = f'{self.filtered_depth * 100:.2f}cm'
+        detail = ''
+        if self.marker is None or now - self.marker_time >= self.timeout:
+            self.centered = False
+            self.at_distance = False
+            self.brake(dt)
+            status = 'marker_lost'
         else:
-            depth_text = 'INVALID'
+            angle, self.centered, error_text = self.tracking_error()
+
+            distance = math.hypot(*self.marker)
+            distance_error = distance - self.target_distance
+
+            # 목표 거리 ±1.0cm 진입 정지 / ±1.5cm 이탈 재개
+            band = 0.015 if self.at_distance else 0.010
+            self.at_distance = abs(distance_error) <= band
+            detail = f' | error={error_text} | distance={distance:.3f} m'
+
+            if angle is None:
+                self.brake(dt)
+                status = 'invalid_projection'
+            elif self.centered and self.at_distance:
+                self.brake(dt)
+                status = 'aligned'
+            else:
+                self.track(angle, distance_error, dt)
+                status = 'tracking_pixel' if self.camera else 'tracking_pose'
+
+        q1_des = self.command_angle(self.target[0])
+        q2_des = self.command_angle(self.target[1])
+
+        if self.enabled:
+            msg = CMD()
+            msg.q1des = float(q1_des)
+            msg.q2des = float(q2_des)
+            self.publisher.publish(msg)
 
         self.get_logger().info(
-            f'X={x * 100:+.2f}cm | '
-            f'ArUco Z={z_aruco * 100:.2f}cm | '
-            f'Depth={depth_text} | '
-            f'Target={self.target_z * 100:.1f}cm | '
-            f'Angle={np.rad2deg(angle_error):+.2f}deg | '
-            f'Ez={depth_error * 100:+.2f}cm | '
-            f'V1={self.velocity[0]:+.3f} | '
-            f'V2={self.velocity[1]:+.3f} | '
-            f'Q1={np.rad2deg(self.q[0]):.2f}deg | '
-            f'Q2={np.rad2deg(self.q[1]):.2f}deg | '
-            f'Q1des={np.rad2deg(self.q_des[0]):.2f}deg | '
-            f'Q2des={np.rad2deg(self.q_des[1]):.2f}deg',
-            throttle_duration_sec=0.2
+            f'{status}{detail} | '
+            f'q1des={q1_des:.3f} rad | q2des={q2_des:.3f} rad',
+            throttle_duration_sec=0.2,
         )
 
 
 def main(args=None):
     rclpy.init(args=args)
-    node = MarkerFollower()
-
+    node = None
     try:
+        node = CenterAlign()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        node.destroy_node()
+        if node is not None:
+            node.destroy_node()
         rclpy.try_shutdown()
 
 

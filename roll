@@ -10,33 +10,25 @@ from sensor_msgs.msg import CameraInfo
 from twolink_msgs.msg import CMD, XYpos
 
 
-# 처음 올린 기구학 코드의 실측값
 L1 = 0.143                 # 아래축 중심 → 윗축 중심 (m)
 L2 = 0.115                 # 윗축 중심 → 카메라 렌즈 중심 (m)
-Q2_STRAIGHT = -0.03125476  # 두 링크를 일자로 폈을 때 qpos2 (rad)
-
-# 두 센서 모두 시계 방향으로 돌리면 측정값이 감소
+Q2_STRAIGHT = -0.03125476  # 팔을 일자로 폈을 때 윗축 센서값 (rad)
 AXIS_SIGN = np.array([-1.0, -1.0])
 
 
 def observation_jacobian(q2_sensor, marker, projection_shift):
-    """두 관절의 센서 기준 속도를 마커의 좌우 각속도와 거리 변화율로 변환."""
+    """센서 기준 관절 속도와 마커의 좌우 각도·거리 변화율 사이의 관계."""
     x, y, z = marker
     bend = AXIS_SIGN[1] * (q2_sensor - Q2_STRAIGHT)
 
-    # 각 열은 아래축, 윗축을 각각 돌릴 때의 렌즈 이동을 나타냄
     right = np.array([L1 * math.cos(bend) + L2, L2])
     forward = np.array([L1 * math.sin(bend), 0.0])
 
-    # 렌즈의 이동과 회전에 따른 카메라 기준 마커 좌표 변화
     dx = -right - z
     dz = -forward + x
 
     projected_x = x + projection_shift
-    angle_row = (
-        (z * dx - projected_x * dz)
-        / (projected_x**2 + z**2)
-    )
+    angle_row = (z * dx - projected_x * dz) / (projected_x**2 + z**2)
 
     distance = math.hypot(x, y, z)
     distance_row = -(x * right + z * forward) / distance
@@ -52,15 +44,15 @@ class CenterAlign(Node):
         self.timeout = 0.5
 
         self.enabled = self.declare_parameter('enabled', True).value
-        self.target_distance = self.declare_parameter(
-            'target_distance', 0.70
-        ).value
+        self.target_distance = self.declare_parameter('target_distance', 0.70).value
         self.kp = self.declare_parameter('kp', 2.0).value
         self.distance_kp = self.declare_parameter('distance_kp', 0.8).value
+
+        # 아래축만 빠르게 설정. 기존 max_velocity 파라미터는 윗축에 적용.
+        self.q1_max_velocity = self.declare_parameter('q1_max_velocity', 1.2).value
         self.max_velocity = self.declare_parameter('max_velocity', 0.4).value
-        self.max_acceleration = self.declare_parameter(
-            'max_acceleration', 3.0
-        ).value
+
+        self.max_acceleration = self.declare_parameter('max_acceleration', 3.0).value
         self.max_lead_deg = self.declare_parameter('max_lead_deg', 2.0).value
         self.deadband_px = self.declare_parameter('deadband_px', 2.0).value
         self.angle_mode = self.declare_parameter(
@@ -74,8 +66,9 @@ class CenterAlign(Node):
             raise ValueError('Invalid command_angle_mode')
 
         for name in (
-            'target_distance', 'kp', 'distance_kp', 'max_velocity',
-            'max_acceleration', 'max_lead_deg', 'deadband_px',
+            'target_distance', 'kp', 'distance_kp',
+            'q1_max_velocity', 'max_velocity', 'max_acceleration',
+            'max_lead_deg', 'deadband_px',
         ):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
@@ -86,7 +79,7 @@ class CenterAlign(Node):
         self.marker = None
         self.marker_time = None
         self.state_time = None
-        self.q = None         # 현재 센서 기준 관절각 [아래축, 윗축]
+        self.q = None
         self.last_raw = None
         self.last_tick = time.monotonic()
         self.reset_tracking()
@@ -95,9 +88,7 @@ class CenterAlign(Node):
             depth=1,
             reliability=ReliabilityPolicy.BEST_EFFORT,
         )
-        self.create_subscription(
-            Pose, '/aruco/poses', self.marker_cb, marker_qos
-        )
+        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, marker_qos)
         self.create_subscription(
             CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data
         )
@@ -108,8 +99,9 @@ class CenterAlign(Node):
         self.create_timer(self.period, self.control)
 
         self.get_logger().info(
-            f'center_align 시작 | 목표 거리={self.target_distance:.2f} m | '
-            f'카메라 정보={camera_topic} | enabled={self.enabled}'
+            f'목표 거리={self.target_distance:.2f} m | '
+            f'아래축 상한={self.q1_max_velocity:.2f} rad/s | '
+            f'윗축 상한={self.max_velocity:.2f} rad/s'
         )
 
     def reset_tracking(self):
@@ -155,7 +147,6 @@ class CenterAlign(Node):
         if self.last_raw is None:
             self.q = raw.copy()
         else:
-            # 예: 359도 → 1도를 +2도 변화로 처리
             delta = (raw - self.last_raw + math.pi) % math.tau - math.pi
             self.q += delta
 
@@ -192,7 +183,6 @@ class CenterAlign(Node):
         return angle, centered, f'{pixel_error:+.1f} px'
 
     def hold(self):
-        # 정지에 진입한 순간의 실측 자세를 두 축의 유지 목표로 저장
         if not self.holding:
             self.target = self.q.copy()
         self.velocity.fill(0.0)
@@ -206,33 +196,34 @@ class CenterAlign(Node):
         shift = self.camera[2] / self.camera[0] if self.camera else 0.0
         jacobian = observation_jacobian(self.q[1], self.marker, shift)
 
-        # 첫 행은 화면 중앙 보정, 둘째 행은 거리 보정
         rates = np.array([
             0.0 if self.centered else -self.kp * angle_error,
             0.0 if self.at_distance else -self.distance_kp * distance_error,
         ])
 
-        # 감쇠 최소제곱으로 아래축·윗축의 목표 속도를 함께 계산
         damping = 0.025
         desired_velocity = jacobian.T @ np.linalg.solve(
             jacobian @ jacobian.T + damping**2 * np.eye(2),
             rates,
         )
 
-        # 두 축의 속도 비율을 유지하면서 최대 속도 제한
+        # [0] 아래축 최대 1.2 rad/s, [1] 윗축 최대 0.4 rad/s.
+        # 한 축이라도 상한을 넘으면 두 축을 같은 비율로 줄인다.
         speed_scale = max(
-            1.0, np.max(np.abs(desired_velocity)) / self.max_velocity
+            1.0,
+            abs(desired_velocity[0]) / self.q1_max_velocity,
+            abs(desired_velocity[1]) / self.max_velocity,
         )
         desired_velocity /= speed_scale
 
-        # 한 제어 주기에 바뀔 수 있는 관절 속도 제한
+        # 기존 가속도 제한 유지
         change = desired_velocity - self.velocity
         max_change = self.max_acceleration * dt
         if max_change > 0:
             accel_scale = max(1.0, np.max(np.abs(change)) / max_change)
             self.velocity += change / accel_scale
 
-        # 각 축의 추적 목표를 실측각 기준 ±max_lead_deg 이내로 제한
+        # 목표각이 실측각에서 기본 ±2도 이내에 머물도록 제한
         next_target = self.target + self.velocity * dt
         self.target = np.clip(
             next_target, self.q - self.max_lead, self.q + self.max_lead
@@ -260,13 +251,11 @@ class CenterAlign(Node):
         else:
             angle, self.centered, error_text = self.tracking_error()
 
-            # 카메라 중심부터 마커 중심까지의 3차원 직선거리 (m)
             distance = math.hypot(*self.marker)
             distance_error = distance - self.target_distance
-
-            # 목표 ±1 cm에 들어오면 거리 보정 종료, ±1.5 cm를 벗어나면 재개
             band = 0.015 if self.at_distance else 0.010
             self.at_distance = abs(distance_error) <= band
+
             detail = (
                 f' | 중앙 오차={error_text} | 거리={distance:.3f} m'
                 f' | 거리 오차={100 * distance_error:+.1f} cm'
@@ -295,6 +284,8 @@ class CenterAlign(Node):
         self.get_logger().info(
             f'{status}{detail} | q1des={q1_des:.3f} rad'
             f' | q2des={q2_des:.3f} rad'
+            f' | 목표 속도=({self.velocity[0]:+.2f}, '
+            f'{self.velocity[1]:+.2f}) rad/s'
             f' | lead=({lead[0]:+.2f}, {lead[1]:+.2f}) deg',
             throttle_duration_sec=0.05,
         )

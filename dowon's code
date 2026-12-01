@@ -58,7 +58,7 @@ CONFIG = {
     'target_z': 0.40,           # 마커와 유지할 거리 [m]
     'depth_enabled': True,      # False면 거리 유지 없이 중앙 정렬만
 
-    # 속도 제한 [rad/s] : 처음엔 낮게, 잘 되면 0.6 / 1.2 까지 올리기
+    # 속도 제한 [rad/s] : use_limits=True일 때만 적용
     'max_vel_q1': 0.3,
     'max_vel_q2': 0.6,
 
@@ -69,8 +69,11 @@ CONFIG = {
     'joint_sign_q1': 1.0,       # 관절 방향이 반대면 -1.0
     'joint_sign_q2': 1.0,
 
-    # 안전장치: 자코비안 점검에서 방향이 반대로 나오면 자동 정지
-    'auto_stop': True,
+    # 안전장치: True면 자코비안 점검에서 방향이 반대로 나올 때 자동 정지 (현재 꺼둠)
+    'auto_stop': False,
+
+    # 속도/가속도/이동범위/명령 선행 제한 (False = 전부 끔, 아두이노 제한에 맡김)
+    'use_limits': False,
 }
 
 
@@ -254,6 +257,7 @@ class MarkerFollower(Node):
         P('max_err_q2', 0.30)
 
         P('auto_stop', CONFIG['auto_stop'])
+        P('use_limits', CONFIG['use_limits'])
         P('publish_viz', True)
         P('base_frame', 'base_link')
         P('plane_z', 0.18)                   # 시각화용 평면 높이 (128+52 mm)
@@ -322,7 +326,12 @@ class MarkerFollower(Node):
         # 3. Subscriber / Publisher / Timer
         # ==========================================
         latest_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        # 마커 노드 버전에 따라 둘 중 하나가 들어옴 (둘 다 구독)
+        #   Pose        /aruco/poses  (수업 기본 코드)
+        #   PoseStamped /aruco/pose   (PoseStamped로 수정한 버전)
         self.create_subscription(Pose, '/aruco/poses', self.marker_cb, latest_qos)
+        self.create_subscription(PoseStamped, '/aruco/pose',
+                                 lambda m: self.marker_cb(m.pose), latest_qos)
         self.create_subscription(XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data)
         self.create_subscription(Image, '/camera/camera/aligned_depth_to_color/image_raw',
                                  self.depth_cb, qos_profile_sensor_data)
@@ -614,14 +623,16 @@ class MarkerFollower(Node):
             self.get_logger().warn('IK: target out of workspace - moving to closest pose',
                                    throttle_duration_sec=1.0)
 
-        # 5. 관절속도 제한 (방향 유지 스케일링) + 가속도 제한
+        # 5. 관절속도 (use_limits=True일 때만 속도/가속도 제한)
         v_target = self.thetadot_to_qdot(thdot)
-        vmax = np.array([self.max_vel_q1, self.max_vel_q2])
-        scale = max(1.0, float(np.max(np.abs(v_target) / vmax)))
-        v_target /= scale
-
-        amax = np.array([self.max_acc_q1, self.max_acc_q2]) * dt
-        self.v += np.clip(v_target - self.v, -amax, amax)
+        if self.use_limits:
+            vmax = np.array([self.max_vel_q1, self.max_vel_q2])
+            scale = max(1.0, float(np.max(np.abs(v_target) / vmax)))
+            v_target /= scale
+            amax = np.array([self.max_acc_q1, self.max_acc_q2]) * dt
+            self.v += np.clip(v_target - self.v, -amax, amax)
+        else:
+            self.v = v_target
         if self.lock_q1:
             self.v[0] = 0.0
 
@@ -644,12 +655,12 @@ class MarkerFollower(Node):
         )
 
     def integrate_and_publish(self, dt):
-        nq1 = self.q_des[0] + self.v[0] * dt
-        nq1 = float(np.clip(nq1, self.q[0] - self.max_err_q1, self.q[0] + self.max_err_q1))
-        nq1 = float(np.clip(nq1, self.q_start[0] - self.range_q1, self.q_start[0] + self.range_q1))
-
-        nq2 = self.q_des[1] + self.v[1] * dt
-        nq2 = float(np.clip(nq2, self.q[1] - self.max_err_q2, self.q[1] + self.max_err_q2))
+        nq1 = float(self.q_des[0] + self.v[0] * dt)
+        nq2 = float(self.q_des[1] + self.v[1] * dt)
+        if self.use_limits:
+            nq1 = float(np.clip(nq1, self.q[0] - self.max_err_q1, self.q[0] + self.max_err_q1))
+            nq1 = float(np.clip(nq1, self.q_start[0] - self.range_q1, self.q_start[0] + self.range_q1))
+            nq2 = float(np.clip(nq2, self.q[1] - self.max_err_q2, self.q[1] + self.max_err_q2))
 
         self.q_des[0], self.q_des[1] = nq1, nq2
         self.publish_cmd()

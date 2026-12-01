@@ -48,6 +48,32 @@ from std_msgs.msg import Float64MultiArray
 from twolink_msgs.msg import CMD, XYpos
 
 
+# ======================================================================
+# ★ 설정값: 여기만 고치고 `ros2 run marker_follower follower` 로 실행 ★
+#   (값을 바꾼 뒤에는 colcon build --packages-select marker_follower 다시 하기)
+# ======================================================================
+CONFIG = {
+    'enabled': True,            # 실행하자마자 추종 시작 (False면 계산/로그만)
+    'control_mode': 'jacobian',  # 'jacobian' 또는 'ik'
+    'target_z': 0.40,           # 마커와 유지할 거리 [m]
+    'depth_enabled': True,      # False면 거리 유지 없이 중앙 정렬만
+
+    # 속도 제한 [rad/s] : 처음엔 낮게, 잘 되면 0.6 / 1.2 까지 올리기
+    'max_vel_q1': 0.3,
+    'max_vel_q2': 0.6,
+
+    # 카메라 장착 위치 (자로 재서 입력)
+    'cam_dx': 0.05,             # joint2 축 → 카메라 렌즈, link2 길이 방향 [m]
+    'cam_dy': 0.0,              # link2 옆 방향 [m]
+    'cam_yaw_deg': 0.0,         # link2 방향 기준 카메라가 바라보는 각도 [deg]
+    'joint_sign_q1': 1.0,       # 관절 방향이 반대면 -1.0
+    'joint_sign_q2': 1.0,
+
+    # 안전장치: 자코비안 점검에서 방향이 반대로 나오면 자동 정지
+    'auto_stop': True,
+}
+
+
 def wrap_pi(a):
     """각도를 (-pi, pi] 로 정규화 (numpy 배열도 지원)"""
     return np.remainder(np.asarray(a) + math.pi, math.tau) - math.pi
@@ -187,20 +213,20 @@ class MarkerFollower(Node):
         # 1. 파라미터 (ros2 param set 으로 실행 중 변경 가능)
         # ==========================================
         P = self._declare
-        P('enabled', False)
-        P('control_mode', 'jacobian')        # 'jacobian' | 'ik'
-        P('depth_enabled', True)
+        P('enabled', CONFIG['enabled'])
+        P('control_mode', CONFIG['control_mode'])        # 'jacobian' | 'ik'
+        P('depth_enabled', CONFIG['depth_enabled'])
         P('lock_q1', False)                  # True면 Q2만 사용
-        P('target_z', 0.40)
+        P('target_z', CONFIG['target_z'])
 
         # --- 기구학 모델 (단위 m, rad) ---
         P('link1_length', 0.143)             # 도면: joint1 ~ joint2 = 143 mm
-        P('cam_dx', 0.05)                    # joint2 축 → 카메라 광학중심 (link2 X방향) [실측 필요]
-        P('cam_dy', 0.0)                     # (link2 Y방향) [실측 필요]
-        P('cam_yaw_deg', 0.0)                # link2 X축 → 카메라 광축 각도 [실측 필요]
+        P('cam_dx', CONFIG['cam_dx'])                    # joint2 축 → 카메라 광학중심 (link2 X방향) [실측 필요]
+        P('cam_dy', CONFIG['cam_dy'])                     # (link2 Y방향) [실측 필요]
+        P('cam_yaw_deg', CONFIG['cam_yaw_deg'])                # link2 X축 → 카메라 광축 각도 [실측 필요]
         P('cam_x_sign', 1.0)                 # 카메라가 뒤집혀 장착되면 -1
-        P('joint_sign_q1', 1.0)              # 엔코더 방향 ↔ 모델(+Z 회전) 방향
-        P('joint_sign_q2', 1.0)
+        P('joint_sign_q1', CONFIG['joint_sign_q1'])              # 엔코더 방향 ↔ 모델(+Z 회전) 방향
+        P('joint_sign_q2', CONFIG['joint_sign_q2'])
         P('q_offset1', 0.0)                  # 엔코더 0점 ↔ 모델 0점 (rad)
         P('q_offset2', 0.0)
 
@@ -219,14 +245,15 @@ class MarkerFollower(Node):
         P('dls_sigma_thresh', 0.10)
 
         # --- 속도/가속도/안전 ---
-        P('max_vel_q1', 0.6)
-        P('max_vel_q2', 1.2)
+        P('max_vel_q1', CONFIG['max_vel_q1'])
+        P('max_vel_q2', CONFIG['max_vel_q2'])
         P('max_acc_q1', 2.5)
         P('max_acc_q2', 4.5)
         P('range_q1', 1.2)                   # 시작 자세 기준 Q1 이동 범위 (rad)
         P('max_err_q1', 0.25)                # 명령이 피드백보다 앞설 수 있는 최대값
         P('max_err_q2', 0.30)
 
+        P('auto_stop', CONFIG['auto_stop'])
         P('publish_viz', True)
         P('base_frame', 'base_link')
         P('plane_z', 0.18)                   # 시각화용 평면 높이 (128+52 mm)
@@ -645,17 +672,32 @@ class MarkerFollower(Node):
                 self._chk[3] += 1
             self._meas_sdot = None
 
-        if now - self._chk_t0 >= 2.0:
-            if self._chk[3] >= 10 and self._chk[1] > 0 and self._chk[2] > 0:
+        if now - self._chk_t0 >= 1.0:
+            if self._chk[3] >= 8 and self._chk[1] > 0 and self._chk[2] > 0:
                 self.jac_cos = self._chk[0] / math.sqrt(self._chk[1] * self._chk[2])
                 msg = f'Jacobian check: cos(pred, meas) = {self.jac_cos:+.2f} (N={self._chk[3]})'
                 if self.jac_cos < -0.3:
                     self.get_logger().error(
-                        msg + ' → 부호 불일치! joint_sign_q1/q2, cam_x_sign, cam_yaw_deg 확인')
+                        msg + ' → 모델 방향 불일치! CONFIG의 cam_yaw_deg / joint_sign_q1,q2 확인')
+                    if self.auto_stop and self.enabled:
+                        self.safety_stop()
                 else:
                     self.get_logger().info(msg)
             self._chk = [0.0, 0.0, 0.0, 0]
             self._chk_t0 = now
+
+    def safety_stop(self):
+        """현재 자세에서 정지하고 추종을 끈다"""
+        self.v[:] = 0.0
+        if self.q is not None and self.q_des is not None:
+            self.q_des = self.q.copy()
+            self.publish_cmd()
+        self.enabled = False
+        self.get_logger().error(
+            '[AUTO-STOP] 로봇이 예상과 반대로 움직여 정지했습니다. '
+            'follower.py 맨 위 CONFIG에서 cam_yaw_deg(0/90/-90/180) 또는 joint_sign 을 바꾸고 '
+            '다시 빌드 후 실행하세요. (마커를 손으로 움직이며 테스트하면 오작동할 수 있음: auto_stop=False)'
+        )
 
     # ==============================================
     # 시각화 (RViz): 카메라 pose, 마커 베이스 좌표, 디버그 값

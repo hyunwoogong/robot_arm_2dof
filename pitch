@@ -1,0 +1,360 @@
+import math
+import time
+
+import rclpy
+from geometry_msgs.msg import Pose
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo
+from twolink_msgs.msg import CMD, XYpos
+
+
+# 첫 번째 첨부의 로봇 실측값
+L1 = 0.143
+L2 = 0.115
+Q2_STRAIGHT = -0.03125476
+Q1_SIGN = -1.0
+Q2_SIGN = -1.0
+
+
+def limit(value, maximum):
+    """값을 -maximum ~ +maximum 범위로 제한."""
+    return max(-maximum, min(value, maximum))
+
+
+def distance_jacobian(q2_sensor, marker):
+    """센서 기준 관절 속도가 마커까지의 직선거리에 주는 영향."""
+    x, y, z = marker
+    distance = math.hypot(x, y, z)
+    bend = Q2_SIGN * (q2_sensor - Q2_STRAIGHT)
+
+    right_q1 = L1 * math.cos(bend) + L2
+    forward_q1 = L1 * math.sin(bend)
+
+    # distance_rate = j1 * q1_velocity + j2 * q2_velocity
+    j1 = -Q1_SIGN * (x * right_q1 + z * forward_q1) / distance
+    j2 = -Q2_SIGN * x * L2 / distance
+    return j1, j2
+
+
+class CenterAlign(Node):
+    def __init__(self):
+        super().__init__('center_align')
+
+        self.timeout = 0.5
+        self.enabled = self.declare_parameter('enabled', True).value
+        self.period = self.declare_parameter('control_period', 0.005).value
+        self.angle_mode = self.declare_parameter(
+            'command_angle_mode', 'continuous'
+        ).value
+        camera_topic = self.declare_parameter(
+            'camera_info_topic', '/camera/camera_info'
+        ).value
+
+        # 윗축 중앙 추종: 두 번째 첨부의 설정
+        self.direction = self.declare_parameter('direction', -1).value
+        self.kp = self.declare_parameter('kp', 2.0).value
+        self.deadband_px = self.declare_parameter('deadband_px', 2.0).value
+        self.q2_max_velocity = self.declare_parameter(
+            'q2_max_velocity', 0.4
+        ).value
+        self.q2_max_acceleration = self.declare_parameter(
+            'q2_max_acceleration', 3.0
+        ).value
+        self.max_lead_deg = self.declare_parameter('max_lead_deg', 2.0).value
+
+        # 아래축 거리 제어: 첫 번째 첨부의 설정
+        self.target_distance = self.declare_parameter(
+            'target_distance', 0.35
+        ).value
+        self.distance_kp = self.declare_parameter('distance_kp', 0.8).value
+        self.damping = self.declare_parameter('damping', 0.08).value
+        self.q1_max_velocity = self.declare_parameter(
+            'max_velocity', 0.60
+        ).value
+        self.q1_max_acceleration = self.declare_parameter(
+            'max_acceleration', 1.2
+        ).value
+        self.q1_max_lead = self.declare_parameter('max_lead', 0.25).value
+        self.alpha_xy = self.declare_parameter('alpha_xy', 0.35).value
+        self.alpha_z = self.declare_parameter('alpha_z', 0.15).value
+        self.task_blend_time = self.declare_parameter(
+            'task_blend_time', 0.12
+        ).value
+
+        if self.direction not in (-1, 1):
+            raise ValueError('direction must be -1 or 1')
+        if self.angle_mode not in ('continuous', 'signed', 'unsigned'):
+            raise ValueError('Invalid command_angle_mode')
+
+        for name in (
+            'period', 'kp', 'deadband_px', 'q2_max_velocity',
+            'q2_max_acceleration', 'max_lead_deg', 'target_distance',
+            'distance_kp', 'damping', 'q1_max_velocity',
+            'q1_max_acceleration', 'q1_max_lead', 'task_blend_time',
+        ):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f'{name} must be finite and positive')
+
+        for alpha in (self.alpha_xy, self.alpha_z):
+            if not 0.0 < alpha <= 1.0:
+                raise ValueError('EMA alpha must be in (0, 1]')
+
+        self.q2_max_lead = math.radians(self.max_lead_deg)
+        self.camera = None
+        self.marker_raw = None
+        self.marker_filtered = None
+        self.marker_time = None
+        self.state_time = None
+        self.last_raw = None
+        self.q1 = None
+        self.q2 = None
+        self.last_tick = time.monotonic()
+        self.reset_tracking()
+
+        marker_qos = QoSProfile(
+            depth=1,
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+        )
+        self.create_subscription(
+            Pose, '/aruco/poses', self.marker_cb, marker_qos
+        )
+        self.create_subscription(
+            CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data
+        )
+        self.create_subscription(
+            XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data
+        )
+        self.publisher = self.create_publisher(CMD, '/des_value', 10)
+        self.create_timer(self.period, self.control)
+
+        self.get_logger().info(
+            f'center_align 시작 | q2=중앙 추종 | q1=거리 보정 | '
+            f'목표 거리={self.target_distance:.2f} m | '
+            f'제어 주기={self.period:.3f} s'
+        )
+
+    def reset_tracking(self):
+        self.q1_target = None
+        self.q2_target = None
+        self.v1 = 0.0
+        self.v2 = 0.0
+        self.centered = False
+        self.at_distance = False
+        self.distance_mix = 0.0
+
+    def camera_cb(self, msg):
+        fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
+        if (
+            msg.width <= 0
+            or fx <= 0
+            or not all(math.isfinite(v) for v in (fx, cx, tx))
+        ):
+            self.camera = None
+            return
+
+        center_x = (msg.width - 1) / 2.0
+        self.camera = (fx, cx, tx, center_x)
+
+    def marker_cb(self, msg):
+        raw = (msg.position.x, msg.position.y, msg.position.z)
+        if not all(math.isfinite(v) for v in raw) or raw[2] <= 0:
+            # 잘못된 프레임은 마지막 유효 수신 시각을 갱신하지 않는다.
+            return
+
+        now = time.monotonic()
+        if self.marker_time is None or now - self.marker_time >= self.timeout:
+            self.reset_tracking()
+            self.marker_filtered = raw
+        else:
+            ox, oy, oz = self.marker_filtered
+            self.marker_filtered = (
+                ox + self.alpha_xy * (raw[0] - ox),
+                oy + self.alpha_xy * (raw[1] - oy),
+                oz + self.alpha_z * (raw[2] - oz),
+            )
+
+        self.marker_raw = raw
+        self.marker_time = now
+
+    def robot_cb(self, msg):
+        raw = (msg.qpos1, msg.qpos2)
+        if not all(math.isfinite(v) for v in raw):
+            return
+
+        now = time.monotonic()
+        if self.last_raw is None:
+            self.q1, self.q2 = raw
+        else:
+            # 센서값이 한 바퀴 경계를 통과해도 연속 각도로 연결
+            self.q1 += math.remainder(raw[0] - self.last_raw[0], math.tau)
+            self.q2 += math.remainder(raw[1] - self.last_raw[1], math.tau)
+
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
+
+        self.last_raw = raw
+        self.state_time = now
+
+    def command_angle(self, angle):
+        if self.angle_mode == 'unsigned':
+            return angle % math.tau
+        if self.angle_mode == 'signed':
+            return (angle + math.pi) % math.tau - math.pi
+        return angle
+
+    def tracking_error(self):
+        # 중앙 추종은 두 번째 첨부처럼 최신 원본 x, z를 사용
+        x, _, z = self.marker_raw
+        scale = 1.5 if self.centered else 1.0
+
+        if self.camera is None:
+            angle = math.atan2(x, z)
+            centered = abs(angle) <= math.radians(0.4 * scale)
+            return angle, centered, f'{math.degrees(angle):+.2f} deg'
+
+        fx, cx, tx, center_x = self.camera
+        image_x = cx + (fx * x + tx) / z
+        pixel_error = image_x - center_x
+        if not math.isfinite(pixel_error):
+            return None, False, 'invalid'
+
+        angle = math.atan2(image_x - cx, fx) - math.atan2(center_x - cx, fx)
+        centered = abs(pixel_error) <= self.deadband_px * scale
+        return angle, centered, f'{pixel_error:+.1f} px'
+
+    def update_q2_center(self, error, centered, dt):
+        """두 번째 첨부의 윗축 중앙 추종."""
+        if centered:
+            if not self.centered:
+                self.q2_target = self.q2
+            self.centered = True
+            self.v2 = 0.0
+            return
+
+        self.centered = False
+        desired = limit(self.direction * self.kp * error, self.q2_max_velocity)
+        self.v2 += limit(desired - self.v2, self.q2_max_acceleration * dt)
+
+        next_target = self.q2_target + self.v2 * dt
+        self.q2_target = self.q2 + limit(
+            next_target - self.q2, self.q2_max_lead
+        )
+
+    def apply_q1_velocity(self, desired, dt):
+        desired = limit(desired, self.q1_max_velocity)
+        self.v1 += limit(desired - self.v1, self.q1_max_acceleration * dt)
+
+        next_target = self.q1_target + self.v1 * dt
+        self.q1_target = self.q1 + limit(
+            next_target - self.q1, self.q1_max_lead
+        )
+
+    def update_q1_distance(self, dt):
+        distance = math.hypot(*self.marker_filtered)
+        error = distance - self.target_distance
+
+        # ±1 cm 안에 들어가면 거리 보정 종료, ±1.5 cm를 벗어나면 재개
+        band = 0.015 if self.at_distance else 0.010
+        self.at_distance = abs(error) <= band
+
+        goal = 0.0 if self.at_distance else 1.0
+        self.distance_mix += limit(
+            goal - self.distance_mix, dt / self.task_blend_time
+        )
+
+        effective_error = math.copysign(max(0.0, abs(error) - 0.010), error)
+        distance_rate = -self.distance_kp * effective_error
+        if self.at_distance:
+            distance_rate = 0.0
+
+        j1, j2 = distance_jacobian(self.q2, self.marker_filtered)
+
+        # 윗축 속도는 중앙 추종기가 이미 정했다.
+        # 윗축으로 예상되는 거리 변화를 빼고 아래축 속도만 구한다.
+        remaining_rate = distance_rate - j2 * self.v2
+        desired_q1 = j1 * remaining_rate / (j1 * j1 + self.damping**2)
+        self.apply_q1_velocity(self.distance_mix * desired_q1, dt)
+        return distance
+
+    def stop_tracking(self, dt):
+        # 윗축은 현재 위치 유지, 아래축은 거리 코드의 가속도 한계로 감속
+        self.centered = False
+        self.at_distance = False
+        self.distance_mix = 0.0
+        self.v2 = 0.0
+        self.q2_target = self.q2
+        self.apply_q1_velocity(0.0, dt)
+
+    def control(self):
+        now = time.monotonic()
+        dt = max(0.0, min(now - self.last_tick, 2.0 * self.period))
+        self.last_tick = now
+
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
+            self.get_logger().warn(
+                'Waiting for fresh /robot_state',
+                throttle_duration_sec=1.0,
+            )
+            return
+
+        if self.q1_target is None:
+            self.q1_target = self.q1
+            self.q2_target = self.q2
+
+        detail = ''
+        if self.marker_time is None or now - self.marker_time >= self.timeout:
+            self.stop_tracking(dt)
+            status = 'marker_lost'
+        else:
+            angle, centered, error_text = self.tracking_error()
+            if angle is None:
+                self.stop_tracking(dt)
+                status = 'invalid_projection'
+            else:
+                self.update_q2_center(angle, centered, dt)
+                distance = self.update_q1_distance(dt)
+                if self.centered and self.at_distance:
+                    status = 'aligned' if self.v1 == 0.0 else 'decelerating'
+                else:
+                    status = 'tracking'
+                detail = (
+                    f' | 중앙 오차={error_text} | 거리={distance:.3f} m'
+                    f' | centered={self.centered}'
+                    f' | at_distance={self.at_distance}'
+                )
+
+        q1_des = self.command_angle(self.q1_target)
+        q2_des = self.command_angle(self.q2_target)
+
+        if self.enabled:
+            msg = CMD()
+            msg.q1des = float(q1_des)
+            msg.q2des = float(q2_des)
+            self.publisher.publish(msg)
+
+        self.get_logger().info(
+            f'{status}{detail} | q1des={q1_des:.3f} | q2des={q2_des:.3f}'
+            f' | 목표 속도=[{self.v1:+.3f}, {self.v2:+.3f}] rad/s',
+            throttle_duration_sec=0.2,
+        )
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = None
+    try:
+        node = CenterAlign()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

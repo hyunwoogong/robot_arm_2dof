@@ -21,7 +21,7 @@ class CenterAlign(Node):
         self.kp = self.declare_parameter('kp', 2.0).value
         self.max_velocity = self.declare_parameter('max_velocity', 0.4).value
         self.max_acceleration = self.declare_parameter(
-            'max_acceleration', 2.0
+            'max_acceleration', 3.0
         ).value
         self.deadband_px = self.declare_parameter('deadband_px', 2.0).value
         self.angle_mode = self.declare_parameter(

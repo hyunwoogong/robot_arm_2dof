@@ -1,0 +1,1 @@
+ros2 run <패키지명> <노드명> --ros-args -p distance_kp:=0.001

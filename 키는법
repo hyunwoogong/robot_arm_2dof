@@ -1,0 +1,14 @@
+#카메라 키는 명령어
+ros2 run realsense2_camera realsense2_camera_node
+
+# ArUco 마커 인식
+ros2 run marker_detection detection_realsense
+
+#로봇팔 시리얼 제어
+ros2 run twolink_control serial_node
+
+#자동 추종 테스트 명령어
+ros2 run marker_follower follower
+
+# 카메라 화면 키는 명령어
+ros2 run rqt_image_view rqt_image_view

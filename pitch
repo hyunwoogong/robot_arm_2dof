@@ -52,7 +52,7 @@ class CenterAlign(Node):
         ).value
 
         # 윗축 중앙 추종: 두 번째 첨부의 설정
-        self.direction = self.declare_parameter('direction', -1).value
+        self.direction = self.declare_parameter('direction', 1).value
         self.kp = self.declare_parameter('kp', 2.0).value
         self.deadband_px = self.declare_parameter('deadband_px', 2.0).value
         self.q2_max_velocity = self.declare_parameter(

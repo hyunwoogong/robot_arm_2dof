@@ -423,7 +423,8 @@ class MarkerFollower(Node):
             self.get_logger().info(
                 f'Init Q=[{math.degrees(q1):.1f}, {math.degrees(self.cont_q2):.1f}]deg | '
                 f'FK: joint2=({p2[0] * 1000:.0f},{p2[1] * 1000:.0f})mm, '
-                f'cam=({pc[0] * 1000:.0f},{pc[1] * 1000:.0f})mm, heading={math.degrees(phi):.1f}deg'
+                f'cam=({pc[0] * 1000:.0f},{pc[1] * 1000:.0f})mm, heading={math.degrees(phi):.1f}deg | '
+                f'펌웨어 EE=(xpos={float(msg.xpos):.4f}, ypos={float(msg.ypos):.4f})'
             )
 
     # ==============================================

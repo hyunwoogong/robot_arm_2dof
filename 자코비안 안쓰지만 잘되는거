@@ -1,0 +1,349 @@
+import math
+import time
+
+import cv2
+import numpy as np
+import rclpy
+
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+
+from cv_bridge import CvBridge
+from sensor_msgs.msg import Image, CameraInfo
+from geometry_msgs.msg import Pose
+from twolink_msgs.msg import CMD, XYpos
+
+
+class MarkerFollower(Node):
+
+    def __init__(self):
+        super().__init__('marker_follower')
+
+        # ==========================================
+        # 1. Tunable ROS 2 Parameters
+        # ==========================================
+        self.enabled = self.declare_parameter('enabled', False).value
+        self.depth_enabled = self.declare_parameter('depth_enabled', True).value
+        self.target_z = self.declare_parameter('target_z', 0.40).value
+
+        # Joint directions (+1.0 or -1.0; 0.0 disables Q1 movement)
+        self.direction_q1 = self.declare_parameter('direction_q1', 1.0).value
+        self.direction_q2 = self.declare_parameter('direction_q2', -1.0).value
+        self.compensation = self.declare_parameter('compensation', 1.0).value
+
+        # Speed & gain parameters (tuned for smooth, responsive tracking)
+        self.kp_depth = self.declare_parameter('kp_depth', 1.8).value
+        self.kp_center = self.declare_parameter('kp_center', 2.5).value
+        self.max_vel_q1 = self.declare_parameter('max_vel_q1', 0.6).value
+        self.max_vel_q2 = self.declare_parameter('max_vel_q2', 1.2).value
+        self.max_acc_q1 = self.declare_parameter('max_acc_q1', 2.5).value
+        self.max_acc_q2 = self.declare_parameter('max_acc_q2', 4.5).value
+
+        # Control loop & safety limits
+        self.dt = 0.02                       # Single 50 Hz loop
+        self.deadband_angle = math.radians(1.0)
+        self.deadband_depth = 0.015          # 1.5 cm
+        self.alpha_angle = 0.45              # EMA filter for angle
+        self.alpha_depth = 0.35              # EMA filter for depth
+
+        self.range_q1 = 1.2                  # Q1 range from start pose (rad)
+        self.max_err_q1 = 0.25               # Max lead over feedback (~14 deg)
+        self.max_err_q2 = 0.30               # Max lead over feedback (~17 deg)
+
+        self.timeout = 0.5
+        self.depth_hold_sec = 0.25           # Keep last valid depth briefly on drops
+        self.depth_roi = 3                   # 7x7 pixel ROI
+
+        # ==========================================
+        # 2. Internal States
+        # ==========================================
+        self.bridge = CvBridge()
+
+        self.marker = None
+        self.depth_image = None
+        self.depth_encoding = None
+        self.camera_matrix = None
+        self.distortion = None
+        self.camera_size = None
+
+        self.filt_angle = None
+        self.filt_depth = None
+
+        self.q = None
+        self.q_start = None
+        self.q_des = None
+        self.last_raw_q2 = None
+        self.cont_q2 = None
+
+        self.v1 = 0.0
+        self.v2 = 0.0
+
+        self.last_marker_time = 0.0
+        self.last_depth_time = 0.0
+        self.last_valid_depth_time = 0.0
+        self.last_state_time = 0.0
+        self.last_loop_time = time.monotonic()
+
+        # ==========================================
+        # 3. Subscribers, Publisher, Single Timer
+        # ==========================================
+        latest_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+
+        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, latest_qos)
+        self.create_subscription(XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data)
+        self.create_subscription(
+            Image,
+            '/camera/camera/aligned_depth_to_color/image_raw',
+            self.depth_cb,
+            qos_profile_sensor_data
+        )
+        self.create_subscription(
+            CameraInfo,
+            '/camera/camera/color/camera_info',
+            self.camera_info_cb,
+            qos_profile_sensor_data
+        )
+
+        self.cmd_pub = self.create_publisher(CMD, '/des_value', 10)
+        self.create_timer(self.dt, self.control_loop)
+
+        self.get_logger().info(
+            f'Smooth MarkerFollower started | enabled={self.enabled} | '
+            f'target_z={self.target_z * 100:.1f}cm | '
+            f'dir_q1={self.direction_q1}, dir_q2={self.direction_q2}'
+        )
+
+    # ==============================================
+    # Callbacks
+    # ==============================================
+    def marker_cb(self, msg):
+        pos = np.array([msg.position.x, msg.position.y, msg.position.z], dtype=float)
+        if np.all(np.isfinite(pos)) and pos[2] > 0.05:
+            self.marker = pos
+            self.last_marker_time = time.monotonic()
+
+    def depth_cb(self, msg):
+        if msg.encoding not in ('16UC1', '32FC1'):
+            return
+        try:
+            self.depth_image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
+            self.depth_encoding = msg.encoding
+            self.last_depth_time = time.monotonic()
+        except Exception as e:
+            self.get_logger().warn(f'Depth decode error: {e}', throttle_duration_sec=2.0)
+
+    def camera_info_cb(self, msg):
+        k = np.array(msg.k, dtype=float).reshape(3, 3)
+        if np.all(np.isfinite(k)) and k[0, 0] > 0.0 and k[1, 1] > 0.0:
+            self.camera_matrix = k
+            self.distortion = np.array(msg.d, dtype=float)
+            self.camera_size = (msg.width, msg.height)
+
+    def robot_cb(self, msg):
+        q1, raw_q2 = float(msg.qpos1), float(msg.qpos2)
+        if not (math.isfinite(q1) and math.isfinite(raw_q2)):
+            return
+
+        # Keep Q2 continuous across +/-pi boundary
+        if self.last_raw_q2 is None:
+            self.cont_q2 = raw_q2
+        else:
+            self.cont_q2 += math.remainder(raw_q2 - self.last_raw_q2, math.tau)
+        self.last_raw_q2 = raw_q2
+
+        self.q = np.array([q1, self.cont_q2], dtype=float)
+        self.last_state_time = time.monotonic()
+
+        if self.q_start is None:
+            self.q_start = self.q.copy()
+            self.q_des = self.q.copy()
+            self.get_logger().info(
+                f'Init Q1={math.degrees(q1):.1f}deg, Q2={math.degrees(self.cont_q2):.1f}deg'
+            )
+
+    # ==============================================
+    # RealSense Depth Lookup (with seamless fallback)
+    # ==============================================
+    def get_realsense_depth(self, now):
+        if (
+            self.marker is None
+            or self.depth_image is None
+            or self.camera_matrix is None
+            or (now - self.last_depth_time) > self.timeout
+        ):
+            return None
+
+        x, y, z = self.marker
+        pts, _ = cv2.projectPoints(
+            np.array([[x, y, z]], dtype=np.float64),
+            np.zeros(3), np.zeros(3),
+            self.camera_matrix, self.distortion
+        )
+        u, v = int(round(pts[0, 0, 0])), int(round(pts[0, 0, 1]))
+        h, w = self.depth_image.shape[:2]
+
+        if self.camera_size != (w, h) or not (0 <= u < w and 0 <= v < h):
+            return None
+
+        r = self.depth_roi
+        roi = self.depth_image[
+            max(0, v - r):min(h, v + r + 1),
+            max(0, u - r):min(w, u + r + 1)
+        ].astype(np.float64)
+
+        if self.depth_encoding == '16UC1':
+            roi *= 0.001
+
+        valid = roi[np.isfinite(roi) & (roi > 0.15) & (roi < 3.0)]
+        if valid.size < 3:
+            return None
+
+        return float(np.median(valid))
+
+    # ==============================================
+    # Single 50 Hz Control Loop
+    # ==============================================
+    def control_loop(self):
+        now = time.monotonic()
+        dt = max(0.001, min(0.05, now - self.last_loop_time))
+        self.last_loop_time = now
+
+        # 1. Check robot feedback
+        if self.q is None or (now - self.last_state_time) > self.timeout:
+            self.v1 = 0.0
+            self.v2 = 0.0
+            self.get_logger().warn('Waiting for /robot_state...', throttle_duration_sec=1.5)
+            return
+
+        # 2. Smooth deceleration when marker is lost (no abrupt snap)
+        if self.marker is None or (now - self.last_marker_time) > self.timeout:
+            self.filt_angle = None
+            self.filt_depth = None
+            self.v1 *= 0.7
+            self.v2 *= 0.7
+            if abs(self.v1) < 0.005:
+                self.v1 = 0.0
+            if abs(self.v2) < 0.005:
+                self.v2 = 0.0
+
+            self.q_des[0] = float(np.clip(
+                self.q_des[0] + self.v1 * dt,
+                self.q_start[0] - self.range_q1,
+                self.q_start[0] + self.range_q1
+            ))
+            self.q_des[1] += self.v2 * dt
+            self.publish_cmd()
+            self.get_logger().warn('Marker lost - decelerating smoothly', throttle_duration_sec=1.5)
+            return
+
+        # 3. Filter angle & depth (never hard-stop on 1-frame depth holes)
+        x, y, z_aruco = self.marker
+        raw_angle = math.atan2(x, z_aruco)
+        if self.filt_angle is None:
+            self.filt_angle = raw_angle
+        else:
+            self.filt_angle = (
+                self.alpha_angle * raw_angle + (1.0 - self.alpha_angle) * self.filt_angle
+            )
+
+        rs_depth = self.get_realsense_depth(now)
+        if rs_depth is not None:
+            self.last_valid_depth_time = now
+            meas_depth = rs_depth
+        elif self.filt_depth is not None and (now - self.last_valid_depth_time) < self.depth_hold_sec:
+            # Brief 1~2 frame depth hole: coast smoothly on previous value
+            meas_depth = self.filt_depth
+        else:
+            # Fallback to ArUco Z if RealSense depth stays unavailable
+            meas_depth = float(z_aruco)
+
+        if self.filt_depth is None:
+            self.filt_depth = meas_depth
+        else:
+            self.filt_depth = (
+                self.alpha_depth * meas_depth + (1.0 - self.alpha_depth) * self.filt_depth
+            )
+
+        # 4. Compute errors with soft deadband
+        angle_err = self.filt_angle if abs(self.filt_angle) >= self.deadband_angle else 0.0
+        depth_err = (
+            (self.filt_depth - self.target_z)
+            if abs(self.filt_depth - self.target_z) >= self.deadband_depth
+            else 0.0
+        )
+
+        # 5. Q1 (Depth) velocity with smooth acceleration limit
+        if self.depth_enabled and self.direction_q1 in (-1.0, 1.0):
+            v1_target = float(np.clip(
+                self.direction_q1 * self.kp_depth * depth_err,
+                -self.max_vel_q1,
+                self.max_vel_q1
+            ))
+        else:
+            v1_target = 0.0
+
+        dv1 = float(np.clip(v1_target - self.v1, -self.max_acc_q1 * dt, self.max_acc_q1 * dt))
+        self.v1 += dv1
+
+        # 6. Q2 (Center Align + Q1 coupling compensation) velocity
+        v_center = self.direction_q2 * self.kp_center * angle_err
+        v2_target = float(np.clip(
+            v_center - self.compensation * self.v1,
+            -self.max_vel_q2,
+            self.max_vel_q2
+        ))
+        dv2 = float(np.clip(v2_target - self.v2, -self.max_acc_q2 * dt, self.max_acc_q2 * dt))
+        self.v2 += dv2
+
+        # 7. Integrate target angles (no velocity wiping on clamp)
+        next_q1 = self.q_des[0] + self.v1 * dt
+        next_q1 = float(np.clip(next_q1, self.q[0] - self.max_err_q1, self.q[0] + self.max_err_q1))
+        next_q1 = float(np.clip(
+            next_q1,
+            self.q_start[0] - self.range_q1,
+            self.q_start[0] + self.range_q1
+        ))
+
+        next_q2 = self.q_des[1] + self.v2 * dt
+        next_q2 = float(np.clip(next_q2, self.q[1] - self.max_err_q2, self.q[1] + self.max_err_q2))
+
+        self.q_des[0] = next_q1
+        self.q_des[1] = next_q2
+
+        # 8. Publish & Log
+        self.publish_cmd()
+
+        self.get_logger().info(
+            f'Ang={math.degrees(angle_err):+5.1f}deg | '
+            f'Depth={self.filt_depth * 100:5.1f}cm (Ez={depth_err * 100:+5.1f}cm) | '
+            f'V=[{self.v1:+.2f}, {self.v2:+.2f}] | '
+            f'Q=[{math.degrees(self.q[0]):+5.1f}, {math.degrees(self.q[1]):+5.1f}] -> '
+            f'Des=[{math.degrees(self.q_des[0]):+5.1f}, {math.degrees(self.q_des[1]):+5.1f}]',
+            throttle_duration_sec=0.2
+        )
+
+    def publish_cmd(self):
+        if not self.enabled or self.q_des is None:
+            return
+        msg = CMD()
+        msg.xdes = 0.0
+        msg.ydes = 0.0
+        msg.q1des = float(self.q_des[0])
+        msg.q2des = float(self.q_des[1])
+        self.cmd_pub.publish(msg)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = MarkerFollower()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -28,3 +28,12 @@ ls -l /dev/ttyUSB* /dev/ttyACM* -- 노드 확인용
 
 source ~/ros2_ws/install/setup.bash
 ros2 run twolink_gazebo joint_publisher.py - 실제 관절 상태 시각화 노드 실행
+
+
+
+
+빌드 다시하기
+
+cd ~/ros2_ws
+colcon build --packages-select marker_follower
+source install/setup.bash

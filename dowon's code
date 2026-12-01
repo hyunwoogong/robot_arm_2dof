@@ -1,3 +1,35 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Two-link 비주얼 서보잉 노드 (자코비안 + 정/역기구학 버전)
+
+기존 MarkerFollower(Q1=거리, Q2=중앙정렬 휴리스틱)를 기구학 모델 기반으로 재작성한 코드.
+
+[기구학 모델]  (9주차 Two-link Kinematics 자료와 동일한 정의, Top-view 평면)
+  - {0}: joint1 회전축, X0-Y0 평면.  θ1: X0 기준,  θ2: link1 기준 상대각
+  - 정기구학   p2 = [l1 c1,  l1 s1]
+               pc = p2 + R(θ1+θ2) [cam_dx, cam_dy]           (카메라 위치)
+               φ  = θ1 + θ2 + cam_yaw                          (카메라 광축 방향)
+  - 자코비안   ṗc = J(θ) θ̇ ,  J = [[-l1 s1 - l2 s12, -l2 s12],
+                                   [ l1 c1 + l2 c12,  l2 c12]]   (cam_dy=0, l2=cam_dx 일 때)
+  - 역기구학   cosθ2 = (x²+y²-l1²-l2²)/(2 l1 l2),  θ1 = atan2(y,x) - α,
+               α = atan2(l2 sinθ2, l1 + l2 cosθ2)
+
+[제어 모드]  control_mode 파라미터
+  1) 'jacobian' (기본, IBVS)
+       특징 s = [bearing θ_b, depth z, parallel β]
+       ṡ = L_s · J_cam(θ) · θ̇  = J_s θ̇     (L_s: 상호작용 행렬, J_cam: 카메라 자코비안)
+       θ̇ = DLS( J_s ,  -K (s - s*) )          (특이점 근처 감쇠 최소자승)
+  2) 'ik' (PBVS)
+       정기구학으로 마커를 베이스 좌표 P로 변환 → "카메라 + 목표거리"를 가상 링크로 보고
+       강의자료 역기구학 식으로 목표 관절각 θ* 계산 → θ̇ = K (θ* - θ)
+
+필요시 파라미터 (실측해서 꼭 맞출 것):
+  link1_length (도면 143 mm), cam_dx/cam_dy (joint2 축 → 카메라 광학중심),
+  cam_yaw_deg (link2 X축 → 광축 각도), joint_sign_q1/q2, q_offset1/2, cam_x_sign
+  → 실행 중 'Jacobian check' 로그의 cos 값이 +1에 가까우면 모델이 맞는 것.
+"""
+
 import math
 import time
 
@@ -7,59 +39,223 @@ import rclpy
 
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rcl_interfaces.msg import SetParametersResult
 
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image, CameraInfo
-from geometry_msgs.msg import Pose
+from geometry_msgs.msg import Pose, PoseStamped, PointStamped
+from std_msgs.msg import Float64MultiArray
 from twolink_msgs.msg import CMD, XYpos
 
 
+def wrap_pi(a):
+    """각도를 (-pi, pi] 로 정규화 (numpy 배열도 지원)"""
+    return np.remainder(np.asarray(a) + math.pi, math.tau) - math.pi
+
+
+def soft_deadband(e, db):
+    """연속형 데드밴드: |e|<=db 이면 0, 밖에서는 db만큼 줄인 값 (경계에서 점프 없음)"""
+    if abs(e) <= db:
+        return 0.0
+    return e - math.copysign(db, e)
+
+
+# ======================================================================
+# 기구학 모델
+# ======================================================================
+class TwoLinkCameraKinematics:
+    """
+    평면 2자유도 매니퓰레이터 + link2에 장착된 카메라.
+      a  : 카메라 광축(z_cam) 방향 단위벡터 (베이스 좌표)
+      bx : 영상 오른쪽(x_cam) 방향 단위벡터 (베이스 좌표)
+           카메라가 정자세(영상 y가 아래)이면 cam_x_sign=+1, 뒤집혀 있으면 -1
+    """
+
+    def __init__(self, l1, cam_dx, cam_dy, cam_yaw, cam_x_sign=1.0):
+        self.l1 = float(l1)
+        self.cdx = float(cam_dx)
+        self.cdy = float(cam_dy)
+        self.yaw = float(cam_yaw)
+        self.sx = 1.0 if cam_x_sign >= 0.0 else -1.0
+
+    # ---------------- 정기구학 (Forward Kinematics) ----------------
+    def fk(self, th):
+        t1, t2 = float(th[0]), float(th[1])
+        c1, s1 = math.cos(t1), math.sin(t1)
+        c12, s12 = math.cos(t1 + t2), math.sin(t1 + t2)
+
+        p2 = np.array([self.l1 * c1, self.l1 * s1])                 # joint2 위치
+        pc = p2 + np.array([self.cdx * c12 - self.cdy * s12,         # 카메라 위치
+                            self.cdx * s12 + self.cdy * c12])
+        phi = t1 + t2 + self.yaw                                     # 카메라 heading
+        a = np.array([math.cos(phi), math.sin(phi)])
+        bx = self.sx * np.array([math.sin(phi), -math.cos(phi)])
+        return p2, pc, phi, a, bx
+
+    # ---------------- 자코비안 ----------------
+    def jacobian_position(self, th):
+        """카메라 위치 자코비안 J(θ) (2x2):  ṗc = J θ̇"""
+        t1, t2 = float(th[0]), float(th[1])
+        c1, s1 = math.cos(t1), math.sin(t1)
+        c12, s12 = math.cos(t1 + t2), math.sin(t1 + t2)
+        d2 = np.array([-self.cdx * s12 - self.cdy * c12,
+                       self.cdx * c12 - self.cdy * s12])
+        d1 = np.array([-self.l1 * s1, self.l1 * c1]) + d2
+        return np.column_stack((d1, d2))
+
+    def jacobian_camera(self, th):
+        """카메라 좌표계 twist [v_x, v_z, ω] = J_cam θ̇  (3x2)"""
+        _, _, _, a, bx = self.fk(th)
+        Jp = self.jacobian_position(th)
+        return np.vstack((bx @ Jp, a @ Jp, np.ones(2)))
+
+    def interaction_matrix(self, xc, zc):
+        """평면 점 특징의 상호작용 행렬 L_s:  [ẋc, żc] = L_s [v_x, v_z, ω]"""
+        return np.array([[-1.0, 0.0, self.sx * zc],
+                         [0.0, -1.0, -self.sx * xc]])
+
+    def feature_jacobian(self, th, xc, zc):
+        """
+        특징 자코비안 J_s (3x2):  d[bearing, depth, parallel]/dθ
+          bearing  = atan2(xc, zc)
+          depth    = zc
+          parallel = β (마커 법선과 광축 사이 yaw 각)
+        """
+        Jxz = self.interaction_matrix(xc, zc) @ self.jacobian_camera(th)   # 2x2
+        rho2 = max(xc * xc + zc * zc, 1e-6)
+        J_bearing = (zc * Jxz[0] - xc * Jxz[1]) / rho2
+        J_depth = Jxz[1]
+        J_parallel = -self.sx * np.ones(2)
+        return np.vstack((J_bearing, J_depth, J_parallel))
+
+    def marker_in_base(self, th, xc, zc):
+        """카메라 좌표 마커 (xc, zc) → 베이스 좌표 P  (정기구학 이용)"""
+        _, pc, _, a, bx = self.fk(th)
+        return pc + xc * bx + zc * a
+
+    # ---------------- 역기구학 (Inverse Kinematics) ----------------
+    @staticmethod
+    def ik_2link(x, y, l1, l2):
+        """강의자료 역기구학 식. 두 해(elbow ±)와 도달 가능 여부 반환"""
+        c2 = (x * x + y * y - l1 * l1 - l2 * l2) / (2.0 * l1 * l2)
+        reachable = -1.0 <= c2 <= 1.0
+        c2 = min(1.0, max(-1.0, c2))      # 도달 불가 시 가장 가까운(펴진/접힌) 자세
+        sols = []
+        for sgn in (1.0, -1.0):
+            t2 = sgn * math.acos(c2)
+            alpha = math.atan2(l2 * math.sin(t2), l1 + l2 * math.cos(t2))
+            t1 = math.atan2(y, x) - alpha
+            sols.append(np.array([t1, t2]))
+        return sols, reachable
+
+    def ik_look_at(self, P, dist, th_ref):
+        """
+        카메라가 마커 P를 '정중앙, 거리 dist'에서 보도록 하는 관절각.
+        조건  P = pc + dist·a  를 정리하면
+              P = l1·u(θ1) + R(θ1+θ2)·w,   w = [cdx + dist·cosψ, cdy + dist·sinψ]
+        → 길이 |w|, 오프셋 γ=atan2(w) 인 '가상 link2'의 2-link IK 문제가 된다.
+        """
+        w = np.array([self.cdx + dist * math.cos(self.yaw),
+                      self.cdy + dist * math.sin(self.yaw)])
+        l2v = float(np.hypot(w[0], w[1]))
+        gamma = math.atan2(w[1], w[0])
+        if l2v < 1e-6:
+            return np.array(th_ref, dtype=float), False
+
+        sols, reachable = self.ik_2link(float(P[0]), float(P[1]), self.l1, l2v)
+        best = None
+        for t1, t2v in sols:
+            cand = np.array([t1, t2v - gamma])
+            cand = th_ref + wrap_pi(cand - th_ref)        # 현재 자세와 연속이 되도록
+            if best is None or np.linalg.norm(cand - th_ref) < np.linalg.norm(best - th_ref):
+                best = cand
+        return best, reachable
+
+
+# ======================================================================
+# ROS 2 노드
+# ======================================================================
 class MarkerFollower(Node):
+
+    GEOMETRY_PARAMS = ('link1_length', 'cam_dx', 'cam_dy', 'cam_yaw_deg', 'cam_x_sign')
 
     def __init__(self):
         super().__init__('marker_follower')
+        self._param_names = []
 
         # ==========================================
-        # 1. Tunable ROS 2 Parameters
+        # 1. 파라미터 (ros2 param set 으로 실행 중 변경 가능)
         # ==========================================
-        self.enabled = self.declare_parameter('enabled', False).value
-        self.depth_enabled = self.declare_parameter('depth_enabled', True).value
-        self.target_z = self.declare_parameter('target_z', 0.40).value
+        P = self._declare
+        P('enabled', False)
+        P('control_mode', 'jacobian')        # 'jacobian' | 'ik'
+        P('depth_enabled', True)
+        P('lock_q1', False)                  # True면 Q2만 사용
+        P('target_z', 0.40)
 
-        # Joint directions (+1.0 or -1.0; 0.0 disables Q1 movement)
-        self.direction_q1 = self.declare_parameter('direction_q1', 1.0).value
-        self.direction_q2 = self.declare_parameter('direction_q2', -1.0).value
-        self.compensation = self.declare_parameter('compensation', 1.0).value
+        # --- 기구학 모델 (단위 m, rad) ---
+        P('link1_length', 0.143)             # 도면: joint1 ~ joint2 = 143 mm
+        P('cam_dx', 0.05)                    # joint2 축 → 카메라 광학중심 (link2 X방향) [실측 필요]
+        P('cam_dy', 0.0)                     # (link2 Y방향) [실측 필요]
+        P('cam_yaw_deg', 0.0)                # link2 X축 → 카메라 광축 각도 [실측 필요]
+        P('cam_x_sign', 1.0)                 # 카메라가 뒤집혀 장착되면 -1
+        P('joint_sign_q1', 1.0)              # 엔코더 방향 ↔ 모델(+Z 회전) 방향
+        P('joint_sign_q2', 1.0)
+        P('q_offset1', 0.0)                  # 엔코더 0점 ↔ 모델 0점 (rad)
+        P('q_offset2', 0.0)
 
-        # Speed & gain parameters (tuned for smooth, responsive tracking)
-        self.kp_depth = self.declare_parameter('kp_depth', 1.8).value
-        self.kp_center = self.declare_parameter('kp_center', 2.5).value
-        self.max_vel_q1 = self.declare_parameter('max_vel_q1', 0.6).value
-        self.max_vel_q2 = self.declare_parameter('max_vel_q2', 1.2).value
-        self.max_acc_q1 = self.declare_parameter('max_acc_q1', 2.5).value
-        self.max_acc_q2 = self.declare_parameter('max_acc_q2', 4.5).value
+        # --- 제어 이득 (특징 공간, 단위 1/s) ---
+        P('kp_center', 2.5)                  # bearing 수렴 속도
+        P('kp_depth', 1.5)                   # 거리 수렴 속도
+        P('kp_parallel', 1.0)                # 평행 수렴 속도
+        P('w_center', 1.0)                   # 작업 가중치 (0이면 해당 작업 제외)
+        P('w_depth', 1.0)
+        P('w_parallel', 0.0)                 # 2자유도라 3개 작업을 모두 만족할 수 없음 → 절충
+        P('kp_ik', 2.0)                      # ik 모드 관절 공간 이득
 
-        # Control loop & safety limits
-        self.dt = 0.02                       # Single 50 Hz loop
-        self.deadband_angle = math.radians(1.0)
-        self.deadband_depth = 0.015          # 1.5 cm
-        self.alpha_angle = 0.45              # EMA filter for angle
-        self.alpha_depth = 0.35              # EMA filter for depth
+        # --- DLS (특이점 처리) ---
+        P('dls_lambda_min', 0.01)
+        P('dls_lambda_max', 0.10)
+        P('dls_sigma_thresh', 0.10)
 
-        self.range_q1 = 1.2                  # Q1 range from start pose (rad)
-        self.max_err_q1 = 0.25               # Max lead over feedback (~14 deg)
-        self.max_err_q2 = 0.30               # Max lead over feedback (~17 deg)
+        # --- 속도/가속도/안전 ---
+        P('max_vel_q1', 0.6)
+        P('max_vel_q2', 1.2)
+        P('max_acc_q1', 2.5)
+        P('max_acc_q2', 4.5)
+        P('range_q1', 1.2)                   # 시작 자세 기준 Q1 이동 범위 (rad)
+        P('max_err_q1', 0.25)                # 명령이 피드백보다 앞설 수 있는 최대값
+        P('max_err_q2', 0.30)
 
+        P('publish_viz', True)
+        P('base_frame', 'base_link')
+        P('plane_z', 0.18)                   # 시각화용 평면 높이 (128+52 mm)
+
+        # 고정 상수
+        self.dt = 0.02                       # 50 Hz
+        self.deadband_angle = math.radians(0.8)
+        self.deadband_depth = 0.01
+        self.deadband_parallel = math.radians(2.0)
+        self.deadband_joint = math.radians(0.3)
+        self.alpha_angle = 0.45
+        self.alpha_depth = 0.35
+        self.alpha_parallel = 0.25
+        self.alpha_marker_base = 0.35
         self.timeout = 0.5
-        self.depth_hold_sec = 0.25           # Keep last valid depth briefly on drops
-        self.depth_roi = 3                   # 7x7 pixel ROI
+        self.depth_hold_sec = 0.25
+        self.depth_roi = 3
+
+        self.kin = None
+        self._rebuild_kinematics()
+        self.add_on_set_parameters_callback(self._on_param_change)
 
         # ==========================================
-        # 2. Internal States
+        # 2. 내부 상태
         # ==========================================
         self.bridge = CvBridge()
 
         self.marker = None
+        self.marker_quat = None
         self.depth_image = None
         self.depth_encoding = None
         self.camera_matrix = None
@@ -68,15 +264,19 @@ class MarkerFollower(Node):
 
         self.filt_angle = None
         self.filt_depth = None
+        self.filt_beta = None
+        self.filt_P = None
 
         self.q = None
         self.q_start = None
         self.q_des = None
         self.last_raw_q2 = None
         self.cont_q2 = None
+        self.qdot_meas = np.zeros(2)
+        self._prev_q_fb = None
 
-        self.v1 = 0.0
-        self.v2 = 0.0
+        self.v = np.zeros(2)                 # 명령 관절속도 (로봇 관절 좌표)
+        self.sigma_min = float('nan')
 
         self.last_marker_time = 0.0
         self.last_depth_time = 0.0
@@ -84,43 +284,95 @@ class MarkerFollower(Node):
         self.last_state_time = 0.0
         self.last_loop_time = time.monotonic()
 
+        # 자코비안 검증용 (예측 ṡ vs 측정 ṡ)
+        self._prev_feat = None
+        self._meas_sdot = None
+        self._chk = [0.0, 0.0, 0.0, 0]       # Σ(meas·pred), Σ|meas|², Σ|pred|², N
+        self._chk_t0 = time.monotonic()
+        self.jac_cos = float('nan')
+
         # ==========================================
-        # 3. Subscribers, Publisher, Single Timer
+        # 3. Subscriber / Publisher / Timer
         # ==========================================
         latest_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
-
         self.create_subscription(Pose, '/aruco/poses', self.marker_cb, latest_qos)
         self.create_subscription(XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data)
-        self.create_subscription(
-            Image,
-            '/camera/camera/aligned_depth_to_color/image_raw',
-            self.depth_cb,
-            qos_profile_sensor_data
-        )
-        self.create_subscription(
-            CameraInfo,
-            '/camera/camera/color/camera_info',
-            self.camera_info_cb,
-            qos_profile_sensor_data
-        )
+        self.create_subscription(Image, '/camera/camera/aligned_depth_to_color/image_raw',
+                                 self.depth_cb, qos_profile_sensor_data)
+        self.create_subscription(CameraInfo, '/camera/camera/color/camera_info',
+                                 self.camera_info_cb, qos_profile_sensor_data)
 
         self.cmd_pub = self.create_publisher(CMD, '/des_value', 10)
+        self.cam_pose_pub = self.create_publisher(PoseStamped, '/vs/camera_pose', 10)
+        self.marker_base_pub = self.create_publisher(PointStamped, '/vs/marker_base', 10)
+        self.debug_pub = self.create_publisher(Float64MultiArray, '/vs/debug', 10)
+
         self.create_timer(self.dt, self.control_loop)
 
         self.get_logger().info(
-            f'Smooth MarkerFollower started | enabled={self.enabled} | '
-            f'target_z={self.target_z * 100:.1f}cm | '
-            f'dir_q1={self.direction_q1}, dir_q2={self.direction_q2}'
+            f'MarkerFollower(Jacobian/IK) started | mode={self.control_mode} | '
+            f'enabled={self.enabled} | target_z={self.target_z * 100:.1f}cm | '
+            f'l1={self.link1_length * 1000:.0f}mm, cam=({self.cam_dx * 1000:.0f},'
+            f'{self.cam_dy * 1000:.0f})mm, cam_yaw={self.cam_yaw_deg:.1f}deg'
         )
+
+    # ==============================================
+    # 파라미터 처리
+    # ==============================================
+    def _declare(self, name, default):
+        setattr(self, name, self.declare_parameter(name, default).value)
+        self._param_names.append(name)
+
+    def _rebuild_kinematics(self):
+        self.kin = TwoLinkCameraKinematics(
+            self.link1_length, self.cam_dx, self.cam_dy,
+            math.radians(self.cam_yaw_deg), self.cam_x_sign
+        )
+
+    def _on_param_change(self, params):
+        rebuild = False
+        for p in params:
+            if p.name in self._param_names:
+                if p.name == 'control_mode' and p.value not in ('jacobian', 'ik'):
+                    return SetParametersResult(successful=False,
+                                               reason="control_mode must be 'jacobian' or 'ik'")
+                setattr(self, p.name, p.value)
+                rebuild |= p.name in self.GEOMETRY_PARAMS
+        if rebuild:
+            self._rebuild_kinematics()
+        return SetParametersResult(successful=True)
+
+    # 로봇 관절각 q  <->  모델 관절각 θ
+    def q_to_theta(self, q):
+        S = np.array([self.joint_sign_q1, self.joint_sign_q2])
+        return S * (np.asarray(q) - np.array([self.q_offset1, self.q_offset2]))
+
+    def thetadot_to_qdot(self, thdot):
+        return np.array([self.joint_sign_q1, self.joint_sign_q2]) * thdot
 
     # ==============================================
     # Callbacks
     # ==============================================
     def marker_cb(self, msg):
         pos = np.array([msg.position.x, msg.position.y, msg.position.z], dtype=float)
-        if np.all(np.isfinite(pos)) and pos[2] > 0.05:
-            self.marker = pos
-            self.last_marker_time = time.monotonic()
+        if not (np.all(np.isfinite(pos)) and pos[2] > 0.05):
+            return
+        now = time.monotonic()
+
+        # 자코비안 검증용: 측정 특징 변화율 (bearing, z)
+        feat = np.array([math.atan2(pos[0], pos[2]), pos[2]])
+        if self._prev_feat is not None:
+            dt = now - self._prev_feat[0]
+            if 0.005 < dt < 0.2:
+                self._meas_sdot = (feat - self._prev_feat[1]) / dt
+        self._prev_feat = (now, feat)
+
+        self.marker = pos
+        o = msg.orientation
+        quat = np.array([o.x, o.y, o.z, o.w], dtype=float)
+        n = np.linalg.norm(quat)
+        self.marker_quat = quat / n if np.isfinite(n) and n > 1e-6 else None
+        self.last_marker_time = now
 
     def depth_cb(self, msg):
         if msg.encoding not in ('16UC1', '32FC1'):
@@ -143,8 +395,9 @@ class MarkerFollower(Node):
         q1, raw_q2 = float(msg.qpos1), float(msg.qpos2)
         if not (math.isfinite(q1) and math.isfinite(raw_q2)):
             return
+        now = time.monotonic()
 
-        # Keep Q2 continuous across +/-pi boundary
+        # Q2 ±pi 경계 연속화
         if self.last_raw_q2 is None:
             self.cont_q2 = raw_q2
         else:
@@ -152,175 +405,285 @@ class MarkerFollower(Node):
         self.last_raw_q2 = raw_q2
 
         self.q = np.array([q1, self.cont_q2], dtype=float)
-        self.last_state_time = time.monotonic()
+        self.last_state_time = now
+
+        # 측정 관절속도 (자코비안 검증용, EMA)
+        if self._prev_q_fb is not None:
+            dt = now - self._prev_q_fb[0]
+            if 0.002 < dt < 0.2:
+                qd = (self.q - self._prev_q_fb[1]) / dt
+                self.qdot_meas = 0.3 * qd + 0.7 * self.qdot_meas
+        self._prev_q_fb = (now, self.q.copy())
 
         if self.q_start is None:
             self.q_start = self.q.copy()
             self.q_des = self.q.copy()
+            th = self.q_to_theta(self.q)
+            p2, pc, phi, _, _ = self.kin.fk(th)
             self.get_logger().info(
-                f'Init Q1={math.degrees(q1):.1f}deg, Q2={math.degrees(self.cont_q2):.1f}deg'
+                f'Init Q=[{math.degrees(q1):.1f}, {math.degrees(self.cont_q2):.1f}]deg | '
+                f'FK: joint2=({p2[0] * 1000:.0f},{p2[1] * 1000:.0f})mm, '
+                f'cam=({pc[0] * 1000:.0f},{pc[1] * 1000:.0f})mm, heading={math.degrees(phi):.1f}deg'
             )
 
     # ==============================================
-    # RealSense Depth Lookup (with seamless fallback)
+    # RealSense depth (마커 중심 ROI 중앙값)
     # ==============================================
     def get_realsense_depth(self, now):
-        if (
-            self.marker is None
-            or self.depth_image is None
-            or self.camera_matrix is None
-            or (now - self.last_depth_time) > self.timeout
-        ):
+        if (self.marker is None or self.depth_image is None or self.camera_matrix is None
+                or (now - self.last_depth_time) > self.timeout):
             return None
 
         x, y, z = self.marker
-        pts, _ = cv2.projectPoints(
-            np.array([[x, y, z]], dtype=np.float64),
-            np.zeros(3), np.zeros(3),
-            self.camera_matrix, self.distortion
-        )
+        pts, _ = cv2.projectPoints(np.array([[x, y, z]], dtype=np.float64),
+                                   np.zeros(3), np.zeros(3),
+                                   self.camera_matrix, self.distortion)
         u, v = int(round(pts[0, 0, 0])), int(round(pts[0, 0, 1]))
         h, w = self.depth_image.shape[:2]
-
         if self.camera_size != (w, h) or not (0 <= u < w and 0 <= v < h):
             return None
 
         r = self.depth_roi
-        roi = self.depth_image[
-            max(0, v - r):min(h, v + r + 1),
-            max(0, u - r):min(w, u + r + 1)
-        ].astype(np.float64)
-
+        roi = self.depth_image[max(0, v - r):min(h, v + r + 1),
+                               max(0, u - r):min(w, u + r + 1)].astype(np.float64)
         if self.depth_encoding == '16UC1':
             roi *= 0.001
-
         valid = roi[np.isfinite(roi) & (roi > 0.15) & (roi < 3.0)]
         if valid.size < 3:
             return None
-
         return float(np.median(valid))
 
+    def get_parallel_angle(self):
+        """마커 법선과 카메라 광축 사이 yaw 각 β (정면이면 0). 쿼터니언 없으면 None"""
+        if self.marker_quat is None:
+            return None
+        qx, qy, qz, qw = self.marker_quat
+        # 회전행렬의 3번째 열 = 마커 z축(법선)의 카메라 좌표 표현
+        n = np.array([2.0 * (qx * qz + qw * qy),
+                      2.0 * (qy * qz - qw * qx),
+                      1.0 - 2.0 * (qx * qx + qy * qy)])
+        if n[2] > 0.0:                      # 법선이 카메라 쪽을 향하도록 통일
+            n = -n
+        if abs(n[0]) + abs(n[2]) < 1e-6:
+            return None
+        return math.atan2(n[0], -n[2])
+
     # ==============================================
-    # Single 50 Hz Control Loop
+    # 감쇠 최소자승 (Damped Least Squares)
+    # ==============================================
+    def dls_solve(self, J, sdot, weights):
+        rows = [i for i, w in enumerate(weights) if w > 0.0]
+        cols = [1] if self.lock_q1 else [0, 1]
+        thdot = np.zeros(2)
+        if not rows:
+            return thdot
+
+        sw = np.sqrt(np.asarray(weights, dtype=float)[rows])
+        Jw = sw[:, None] * J[np.ix_(rows, cols)]
+        bw = sw * np.asarray(sdot)[rows]
+
+        sv = np.linalg.svd(Jw, compute_uv=False)
+        s_min = float(sv.min()) if sv.size else 0.0
+        self.sigma_min = s_min
+
+        lam2 = self.dls_lambda_min ** 2
+        if s_min < self.dls_sigma_thresh:   # 특이점 근처에서만 감쇠를 키움
+            lam2 += self.dls_lambda_max ** 2 * (1.0 - (s_min / self.dls_sigma_thresh) ** 2)
+
+        n = len(cols)
+        A = np.vstack((Jw, math.sqrt(lam2) * np.eye(n)))
+        b = np.concatenate((bw, np.zeros(n)))
+        thdot[cols] = np.linalg.lstsq(A, b, rcond=None)[0]
+        return thdot
+
+    # ==============================================
+    # 50 Hz 제어 루프
     # ==============================================
     def control_loop(self):
         now = time.monotonic()
         dt = max(0.001, min(0.05, now - self.last_loop_time))
         self.last_loop_time = now
 
-        # 1. Check robot feedback
+        # 1. 로봇 피드백 확인
         if self.q is None or (now - self.last_state_time) > self.timeout:
-            self.v1 = 0.0
-            self.v2 = 0.0
+            self.v[:] = 0.0
             self.get_logger().warn('Waiting for /robot_state...', throttle_duration_sec=1.5)
             return
 
-        # 2. Smooth deceleration when marker is lost (no abrupt snap)
-        if self.marker is None or (now - self.last_marker_time) > self.timeout:
-            self.filt_angle = None
-            self.filt_depth = None
-            self.v1 *= 0.7
-            self.v2 *= 0.7
-            if abs(self.v1) < 0.005:
-                self.v1 = 0.0
-            if abs(self.v2) < 0.005:
-                self.v2 = 0.0
+        th = self.q_to_theta(self.q)
 
-            self.q_des[0] = float(np.clip(
-                self.q_des[0] + self.v1 * dt,
-                self.q_start[0] - self.range_q1,
-                self.q_start[0] + self.range_q1
-            ))
-            self.q_des[1] += self.v2 * dt
-            self.publish_cmd()
+        # 2. 마커 소실 → 부드럽게 감속
+        if self.marker is None or (now - self.last_marker_time) > self.timeout:
+            self.filt_angle = self.filt_depth = self.filt_beta = self.filt_P = None
+            self.v *= 0.7
+            self.v[np.abs(self.v) < 0.005] = 0.0
+            self.integrate_and_publish(dt)
             self.get_logger().warn('Marker lost - decelerating smoothly', throttle_duration_sec=1.5)
             return
 
-        # 3. Filter angle & depth (never hard-stop on 1-frame depth holes)
-        x, y, z_aruco = self.marker
+        # 3. 측정값 필터링 (bearing, depth, parallel)
+        x, _, z_aruco = self.marker
         raw_angle = math.atan2(x, z_aruco)
-        if self.filt_angle is None:
-            self.filt_angle = raw_angle
-        else:
-            self.filt_angle = (
-                self.alpha_angle * raw_angle + (1.0 - self.alpha_angle) * self.filt_angle
-            )
+        self.filt_angle = raw_angle if self.filt_angle is None else (
+            self.alpha_angle * raw_angle + (1.0 - self.alpha_angle) * self.filt_angle)
 
         rs_depth = self.get_realsense_depth(now)
         if rs_depth is not None:
             self.last_valid_depth_time = now
             meas_depth = rs_depth
         elif self.filt_depth is not None and (now - self.last_valid_depth_time) < self.depth_hold_sec:
-            # Brief 1~2 frame depth hole: coast smoothly on previous value
             meas_depth = self.filt_depth
         else:
-            # Fallback to ArUco Z if RealSense depth stays unavailable
             meas_depth = float(z_aruco)
+        self.filt_depth = meas_depth if self.filt_depth is None else (
+            self.alpha_depth * meas_depth + (1.0 - self.alpha_depth) * self.filt_depth)
 
-        if self.filt_depth is None:
-            self.filt_depth = meas_depth
+        beta = self.get_parallel_angle()
+        if beta is not None:
+            self.filt_beta = beta if self.filt_beta is None else (
+                self.alpha_parallel * beta + (1.0 - self.alpha_parallel) * self.filt_beta)
+
+        # 카메라 좌표 마커 위치 (평면): depth=zc, bearing → xc
+        zc = self.filt_depth
+        xc = zc * math.tan(self.filt_angle)
+
+        e_bear = soft_deadband(self.filt_angle, self.deadband_angle)
+        e_depth = soft_deadband(self.filt_depth - self.target_z, self.deadband_depth)
+        e_par = soft_deadband(self.filt_beta, self.deadband_parallel) if self.filt_beta is not None else 0.0
+
+        J_s = self.kin.feature_jacobian(th, xc, zc)        # 3x2
+
+        # 4. 제어 법칙
+        reachable = True
+        if self.control_mode == 'ik':
+            # --- PBVS: 정기구학 → 마커 베이스 좌표 → 역기구학 ---
+            zr = meas_depth
+            P_raw = self.kin.marker_in_base(th, zr * math.tan(raw_angle), zr)
+            self.filt_P = P_raw if self.filt_P is None else (
+                self.alpha_marker_base * P_raw + (1.0 - self.alpha_marker_base) * self.filt_P)
+
+            dist = self.target_z if self.depth_enabled else math.hypot(xc, zc)
+            th_goal, reachable = self.kin.ik_look_at(self.filt_P, dist, th)
+            e_th = np.array([soft_deadband(g - t, self.deadband_joint) for g, t in zip(th_goal, th)])
+            thdot = self.kp_ik * e_th
+            if self.lock_q1:
+                thdot[0] = 0.0
+            self.sigma_min = float(np.linalg.svd(J_s[:2], compute_uv=False).min())
         else:
-            self.filt_depth = (
-                self.alpha_depth * meas_depth + (1.0 - self.alpha_depth) * self.filt_depth
-            )
+            # --- IBVS: θ̇ = DLS(J_s, -K e) ---
+            zs = max(self.target_z, 0.05)                   # depth 행 정규화 (단위 맞춤)
+            J = J_s.copy()
+            J[1] /= zs
+            sdot_des = -np.array([self.kp_center * e_bear,
+                                  self.kp_depth * e_depth / zs,
+                                  self.kp_parallel * e_par])
+            weights = [self.w_center,
+                       self.w_depth if self.depth_enabled else 0.0,
+                       self.w_parallel if self.filt_beta is not None else 0.0]
+            thdot = self.dls_solve(J, sdot_des, weights)
 
-        # 4. Compute errors with soft deadband
-        angle_err = self.filt_angle if abs(self.filt_angle) >= self.deadband_angle else 0.0
-        depth_err = (
-            (self.filt_depth - self.target_z)
-            if abs(self.filt_depth - self.target_z) >= self.deadband_depth
-            else 0.0
-        )
+        if not reachable:
+            self.get_logger().warn('IK: target out of workspace - moving to closest pose',
+                                   throttle_duration_sec=1.0)
 
-        # 5. Q1 (Depth) velocity with smooth acceleration limit
-        if self.depth_enabled and self.direction_q1 in (-1.0, 1.0):
-            v1_target = float(np.clip(
-                self.direction_q1 * self.kp_depth * depth_err,
-                -self.max_vel_q1,
-                self.max_vel_q1
-            ))
-        else:
-            v1_target = 0.0
+        # 5. 관절속도 제한 (방향 유지 스케일링) + 가속도 제한
+        v_target = self.thetadot_to_qdot(thdot)
+        vmax = np.array([self.max_vel_q1, self.max_vel_q2])
+        scale = max(1.0, float(np.max(np.abs(v_target) / vmax)))
+        v_target /= scale
 
-        dv1 = float(np.clip(v1_target - self.v1, -self.max_acc_q1 * dt, self.max_acc_q1 * dt))
-        self.v1 += dv1
+        amax = np.array([self.max_acc_q1, self.max_acc_q2]) * dt
+        self.v += np.clip(v_target - self.v, -amax, amax)
+        if self.lock_q1:
+            self.v[0] = 0.0
 
-        # 6. Q2 (Center Align + Q1 coupling compensation) velocity
-        v_center = self.direction_q2 * self.kp_center * angle_err
-        v2_target = float(np.clip(
-            v_center - self.compensation * self.v1,
-            -self.max_vel_q2,
-            self.max_vel_q2
-        ))
-        dv2 = float(np.clip(v2_target - self.v2, -self.max_acc_q2 * dt, self.max_acc_q2 * dt))
-        self.v2 += dv2
+        # 6. 적분 & 발행
+        self.integrate_and_publish(dt)
 
-        # 7. Integrate target angles (no velocity wiping on clamp)
-        next_q1 = self.q_des[0] + self.v1 * dt
-        next_q1 = float(np.clip(next_q1, self.q[0] - self.max_err_q1, self.q[0] + self.max_err_q1))
-        next_q1 = float(np.clip(
-            next_q1,
-            self.q_start[0] - self.range_q1,
-            self.q_start[0] + self.range_q1
-        ))
-
-        next_q2 = self.q_des[1] + self.v2 * dt
-        next_q2 = float(np.clip(next_q2, self.q[1] - self.max_err_q2, self.q[1] + self.max_err_q2))
-
-        self.q_des[0] = next_q1
-        self.q_des[1] = next_q2
-
-        # 8. Publish & Log
-        self.publish_cmd()
+        # 7. 자코비안 검증 + 시각화 + 로그
+        self.update_jacobian_check(th, J_s, now)
+        if self.publish_viz:
+            self.publish_visualization(th, xc, zc, thdot, J_s)
 
         self.get_logger().info(
-            f'Ang={math.degrees(angle_err):+5.1f}deg | '
-            f'Depth={self.filt_depth * 100:5.1f}cm (Ez={depth_err * 100:+5.1f}cm) | '
-            f'V=[{self.v1:+.2f}, {self.v2:+.2f}] | '
+            f'[{self.control_mode}] Ang={math.degrees(e_bear):+5.1f}deg | '
+            f'Depth={self.filt_depth * 100:5.1f}cm (Ez={e_depth * 100:+5.1f}cm) | '
+            f'Par={math.degrees(self.filt_beta or 0.0):+5.1f}deg | '
+            f'σmin={self.sigma_min:.3f} | V=[{self.v[0]:+.2f}, {self.v[1]:+.2f}] | '
             f'Q=[{math.degrees(self.q[0]):+5.1f}, {math.degrees(self.q[1]):+5.1f}] -> '
             f'Des=[{math.degrees(self.q_des[0]):+5.1f}, {math.degrees(self.q_des[1]):+5.1f}]',
             throttle_duration_sec=0.2
         )
+
+    def integrate_and_publish(self, dt):
+        nq1 = self.q_des[0] + self.v[0] * dt
+        nq1 = float(np.clip(nq1, self.q[0] - self.max_err_q1, self.q[0] + self.max_err_q1))
+        nq1 = float(np.clip(nq1, self.q_start[0] - self.range_q1, self.q_start[0] + self.range_q1))
+
+        nq2 = self.q_des[1] + self.v[1] * dt
+        nq2 = float(np.clip(nq2, self.q[1] - self.max_err_q2, self.q[1] + self.max_err_q2))
+
+        self.q_des[0], self.q_des[1] = nq1, nq2
+        self.publish_cmd()
+
+    # ==============================================
+    # 자코비안 검증: 예측 ṡ = J_s θ̇_meas  vs  측정 ṡ (마커 정지 상태에서 확인)
+    # ==============================================
+    def update_jacobian_check(self, th, J_s, now):
+        if self._meas_sdot is not None:
+            thdot_meas = self.thetadot_to_qdot(self.qdot_meas)   # S·q̇ (S²=I 이므로 역변환도 동일)
+            if np.linalg.norm(thdot_meas) > 0.05:
+                zs = max(self.target_z, 0.05)
+                pred = J_s[:2] @ thdot_meas
+                pred[1] /= zs
+                meas = self._meas_sdot.copy()
+                meas[1] /= zs
+                self._chk[0] += float(meas @ pred)
+                self._chk[1] += float(meas @ meas)
+                self._chk[2] += float(pred @ pred)
+                self._chk[3] += 1
+            self._meas_sdot = None
+
+        if now - self._chk_t0 >= 2.0:
+            if self._chk[3] >= 10 and self._chk[1] > 0 and self._chk[2] > 0:
+                self.jac_cos = self._chk[0] / math.sqrt(self._chk[1] * self._chk[2])
+                msg = f'Jacobian check: cos(pred, meas) = {self.jac_cos:+.2f} (N={self._chk[3]})'
+                if self.jac_cos < -0.3:
+                    self.get_logger().error(
+                        msg + ' → 부호 불일치! joint_sign_q1/q2, cam_x_sign, cam_yaw_deg 확인')
+                else:
+                    self.get_logger().info(msg)
+            self._chk = [0.0, 0.0, 0.0, 0]
+            self._chk_t0 = now
+
+    # ==============================================
+    # 시각화 (RViz): 카메라 pose, 마커 베이스 좌표, 디버그 값
+    # ==============================================
+    def publish_visualization(self, th, xc, zc, thdot, J_s):
+        stamp = self.get_clock().now().to_msg()
+        _, pc, phi, _, _ = self.kin.fk(th)
+        P = self.kin.marker_in_base(th, xc, zc)
+
+        cam = PoseStamped()
+        cam.header.stamp = stamp
+        cam.header.frame_id = self.base_frame
+        cam.pose.position.x, cam.pose.position.y = float(pc[0]), float(pc[1])
+        cam.pose.position.z = float(self.plane_z)
+        cam.pose.orientation.z = math.sin(phi / 2.0)          # x축 = 광축 방향
+        cam.pose.orientation.w = math.cos(phi / 2.0)
+        self.cam_pose_pub.publish(cam)
+
+        mk = PointStamped()
+        mk.header = cam.header
+        mk.point.x, mk.point.y, mk.point.z = float(P[0]), float(P[1]), float(self.plane_z)
+        self.marker_base_pub.publish(mk)
+
+        dbg = Float64MultiArray()
+        dbg.data = [float(self.filt_angle), float(self.filt_depth - self.target_z),
+                    float(self.filt_beta or 0.0), float(np.linalg.det(J_s[:2])),
+                    float(abs(np.linalg.det(self.kin.jacobian_position(th)))),
+                    float(self.sigma_min), float(thdot[0]), float(thdot[1]), float(self.jac_cos)]
+        self.debug_pub.publish(dbg)
 
     def publish_cmd(self):
         if not self.enabled or self.q_des is None:

@@ -13,7 +13,7 @@ class CenterAlign(Node):
     def __init__(self):
         super().__init__('center_align')
 
-        self.period = 0.005  # 제어 주기 10ms
+        self.period = 0.005  # 제어 주기 5 ms
         self.timeout = 0.5
 
         self.enabled = self.declare_parameter('enabled', True).value
@@ -23,6 +23,7 @@ class CenterAlign(Node):
         self.max_acceleration = self.declare_parameter(
             'max_acceleration', 3.0
         ).value
+        self.max_lead_deg = self.declare_parameter('max_lead_deg', 2.0).value
         self.deadband_px = self.declare_parameter('deadband_px', 2.0).value
         self.angle_mode = self.declare_parameter(
             'command_angle_mode', 'continuous'
@@ -37,10 +38,20 @@ class CenterAlign(Node):
             raise ValueError(
                 'command_angle_mode must be continuous, unsigned or signed'
             )
-        for name in ('kp', 'max_velocity', 'max_acceleration', 'deadband_px'):
+
+        for name in (
+            'kp',
+            'max_velocity',
+            'max_acceleration',
+            'max_lead_deg',
+            'deadband_px',
+        ):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f'{name} must be finite and positive')
+
+        # 파라미터는 도 단위로 받고 내부 제어에는 라디안을 사용
+        self.max_lead = math.radians(self.max_lead_deg)
 
         self.camera = None
         self.marker = None
@@ -55,7 +66,6 @@ class CenterAlign(Node):
         self.centered = False
         self.last_tick = time.monotonic()
 
-        # 처리 대기 중인 마커 좌표는 가장 최근 값 하나만 보관
         marker_qos = QoSProfile(
             depth=1,
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -72,7 +82,8 @@ class CenterAlign(Node):
 
         self.get_logger().info(
             f'center_align started | enabled={self.enabled} | '
-            f'command_angle_mode={self.angle_mode}'
+            f'command_angle_mode={self.angle_mode} | '
+            f'max_lead={self.max_lead_deg:.2f} deg'
         )
 
     def reset_tracking(self):
@@ -121,7 +132,7 @@ class CenterAlign(Node):
                 f'윗축={math.degrees(raw_q2):.2f}도'
             )
         else:
-            # 예: 359도에서 1도로 넘어가면 +2도로 처리
+            # 359도에서 1도로 넘어가면 +2도로 처리
             delta = math.remainder(raw_q2 - self.last_raw_q2, math.tau)
             self.q2 += delta
 
@@ -141,7 +152,7 @@ class CenterAlign(Node):
     def tracking_error(self):
         x, z = self.marker
 
-        # 이미 중앙에 있으면 재출발 기준을 조금 넓혀 떨림을 줄임
+        # 중앙에 도착한 뒤에는 재출발 기준을 넓혀 떨림을 줄임
         threshold_scale = 1.5 if self.centered else 1.0
 
         if self.camera is None:
@@ -205,12 +216,17 @@ class CenterAlign(Node):
                     min(desired_velocity, self.max_velocity),
                 )
 
-                # 목표 속도까지 한 번에 뛰지 않도록 가속도 제한
+                # 가속도 제한을 적용해 이번 주기의 속도를 계산
                 max_change = self.max_acceleration * dt
                 change = desired_velocity - self.velocity
                 self.velocity += max(-max_change, min(change, max_change))
 
-                self.q2_target += self.velocity * dt
+                # 목표각이 측정된 윗축 각도에서 ±max_lead 이내에 머물도록 제한
+                next_target = self.q2_target + self.velocity * dt
+                self.q2_target = max(
+                    self.q2 - self.max_lead,
+                    min(next_target, self.q2 + self.max_lead),
+                )
                 target = self.q2_target
                 status = f'tracking_{source}'
 
@@ -222,11 +238,15 @@ class CenterAlign(Node):
             msg.q2des = float(q2_des)
             self.publisher.publish(msg)
 
+        # 회전 경계에서도 차이가 올바르게 표시되도록 연속각으로 계산
+        lead_deg = math.degrees(target - self.q2)
         self.get_logger().info(
             f'{status} | error={error_text} | '
             f'q2={math.degrees(self.q2):.2f} deg | '
-            f'q2des={math.degrees(q2_des):.2f} deg',
-            throttle_duration_sec=0.5,
+            f'q2des={math.degrees(q2_des):.2f} deg | '
+            f'velocity={self.velocity:+.3f} rad/s | '
+            f'lead={lead_deg:+.2f} deg',
+            throttle_duration_sec=0.05,
         )
 
 

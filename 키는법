@@ -12,3 +12,19 @@ ros2 run marker_follower follower
 
 # 카메라 화면 키는 명령어
 ros2 run rqt_image_view rqt_image_view
+
+#가제보 실행
+source ~/ros2_ws/install/setup.bash
+ros2 launch twolink_gazebo gazebo.launch.py
+
+#터미널2에서 더미데이터 먼저실행 OR 실제 로봇 시리얼 통신 노드 실행
+source ~/ros2_ws/install/setup.bash
+ros2 launch twolink_gazebo gazebo.launch.py  (실제 로봇)
+
+source ~/ros2_ws/install/setup.bash
+ros2 run twolink_gazebo dummy_data_publisher.py (더미데이터)
+
+ls -l /dev/ttyUSB* /dev/ttyACM* -- 노드 확인용
+
+source ~/ros2_ws/install/setup.bash
+ros2 run twolink_gazebo joint_publisher.py - 실제 관절 상태 시각화 노드 실행

@@ -31,7 +31,9 @@ ros2 run twolink_gazebo joint_publisher.py - 실제 관절 상태 시각화 노�
 
 
 
+source ~/ros2_ws/install/setup.bash
 
+ros2 param set /marker_follower enabled true     # 추종 시작 (로봇이 움직임)
 빌드 다시하기
 
 cd ~/ros2_ws

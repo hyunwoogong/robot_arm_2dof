@@ -13,7 +13,7 @@ class CenterAlign(Node):
     def __init__(self):
         super().__init__('center_align')
 
-        self.period = 0.01  # 제어 주기 10ms
+        self.period = 0.005  # 제어 주기 10ms
         self.timeout = 0.5
 
         self.enabled = self.declare_parameter('enabled', True).value

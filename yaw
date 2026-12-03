@@ -11,132 +11,142 @@ from sensor_msgs.msg import CameraInfo
 from twolink_msgs.msg import CMD, XYpos
 
 
-L1 = 0.143
-L2 = 0.115
+L1, L2 = 0.143, 0.115
 Q2_STRAIGHT = -0.03125476
-AXIS_SIGN = np.array([-1.0, -1.0])
+TIMEOUT = 0.5
 
 
-def jacobian(q2, marker):
+def lower_request(bend, marker, angle_rate, dist_rate, damping):
+    """DLS로 아래축 요구 속도와 그중 거리 보정 성분을 계산한다."""
     x, y, z = marker
-    bend = AXIS_SIGN[1] * (q2 - Q2_STRAIGHT)
-
     right = np.array([L1 * math.cos(bend) + L2, L2])
     forward = np.array([L1 * math.sin(bend), 0.0])
-    dx = -right - z
-    dz = -forward + x
 
-    angle_row = (z * dx - x * dz) / (x * x + z * z)
-    distance_row = -(x * right + z * forward) / math.hypot(x, y, z)
-    return np.vstack((angle_row, distance_row)) * AXIS_SIGN
+    # 기존 로봇의 두 센서 축 부호(-1, -1)를 포함한 자코비안
+    j_angle = (z * (right + z) + x * (x - forward)) / (x*x + z*z)
+    j_dist = (x * right + z * forward) / math.hypot(x, y, z)
+    J = np.vstack((j_angle, j_dist))
+
+    weights = np.linalg.solve(J @ J.T + damping**2 * np.eye(2), J[:, 0])
+    dist_part = weights[1] * dist_rate
+    return weights[0] * angle_rate + dist_part, dist_part
 
 
 class CenterAlign(Node):
     def __init__(self):
         super().__init__('center_align')
-        p = self.declare_parameter
 
-        # 첫 번째 코드의 기본 설정
-        self.enabled = p('enabled', True).value
-        self.target_distance = p('target_distance', 0.35).value
-        self.kp = p('kp', 2.5).value
-        self.distance_kp = p('distance_kp', 2.0).value
-        self.damping = p('damping', 0.08).value
-        self.max_velocity = p('max_velocity', 0.7).value
-        self.max_acceleration = p('max_acceleration', 3.0).value
-        self.max_lead = p('max_lead', 0.20).value
+        def p(name, default):
+            return self.declare_parameter(name, default).value
 
-        self.alpha_xy = p('alpha_xy', 0.6).value
-        self.alpha_z = p('alpha_z', 0.35).value
-        self.deadband_angle = math.radians(p('deadband_deg', 0.5).value)
-        self.deadband_dist = p('deadband_dist', 0.01).value
-        self.restart_scale = p('restart_scale', 1.5).value
-        self.angle_mode = p('command_angle_mode', 'continuous').value
+        self.enabled = p('enabled', True)
+        self.goal = p('target_distance', 0.35)
+        self.period = p('control_period', 0.02)
 
-        # 두 번째 코드에서 가져온 윗축 설정
-        self.kp_q2 = p('kp_q2', 1.32).value
-        self.vmax_q2 = p('max_velocity_q2', 0.95).value
-        self.amax_q2 = p('max_accel_q2', 2.5).value
-        camera_topic = p('camera_info_topic', '/camera/camera_info').value
+        self.kp = p('kp', 3.0)
+        self.dist_kp = p('distance_kp', 3.2)
+        self.kp_q2 = p('kp_q2', 2.4)
+        self.damping = p('damping', 0.08)
 
-        if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
+        # 아래축 속도·가속도
+        self.v1 = p('max_velocity', 1.0)
+        self.a1 = p('max_acceleration', 3.5)
+
+        # 윗축 속도·가속도
+        self.v2 = p('max_velocity_q2', 0.95)
+        self.a2 = p('max_accel_q2', 2.5)
+
+        self.lead = p('max_lead', 0.20)
+        xy = p('alpha_xy', 0.60)
+        self.alpha = np.array([xy, xy, p('alpha_z', 0.35)])
+        self.angle_band = math.radians(p('deadband_deg', 0.5))
+        self.dist_band = p('deadband_dist', 0.01)
+        self.restart = p('restart_scale', 1.5)
+        self.mode = p('command_angle_mode', 'continuous')
+        camera_topic = p('camera_info_topic', '/camera/camera_info')
+
+        positive = (
+            self.goal, self.period, self.kp, self.dist_kp, self.kp_q2,
+            self.damping, self.v1, self.v2, self.a1, self.a2,
+            self.lead, self.angle_band, self.dist_band,
+        )
+        if not all(math.isfinite(v) and v > 0 for v in positive):
+            raise ValueError('Invalid control parameters')
+        if not np.all((self.alpha > 0) & (self.alpha <= 1)):
+            raise ValueError('EMA alpha must be in (0, 1]')
+        if not math.isfinite(self.restart) or self.restart < 1:
+            raise ValueError('restart_scale must be >= 1')
+        if self.mode not in ('continuous', 'signed', 'unsigned'):
             raise ValueError('Invalid command_angle_mode')
 
-        for value in (
-            self.max_velocity, self.max_acceleration, self.damping,
-            self.vmax_q2, self.amax_q2,
-        ):
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError('속도·가속도·감쇠는 양수여야 합니다.')
-
-        self.period = 0.001
-        self.timeout = 0.5
-
-        self.marker = None
-        self.camera = None
-        self.q = None
-        self.last_raw = None
-        self.target = None
-        self.marker_time = 0.0
-        self.state_time = 0.0
-
+        self.q = self.target = self.marker = self.camera = None
+        self.state_time = self.marker_time = -math.inf
+        self.last_tick = time.monotonic()
         self.velocity = np.zeros(2)
-        self.base_velocity = np.zeros(2)
         self.q1_dist = 0.0
-        self.holding = False
-        self.upper_centered = False
+        self.holding = self.upper_centered = False
+        self.log_sample = None
 
-        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, 10)
-        self.create_subscription(XYpos, '/robot_state', self.robot_cb, 10)
-        self.create_subscription(
-            CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data
-        )
+        qos = qos_profile_sensor_data
+        self.create_subscription(Pose, '/aruco/poses', self.on_marker, qos)
+        self.create_subscription(XYpos, '/robot_state', self.on_state, qos)
+        self.create_subscription(CameraInfo, camera_topic, self.on_camera, qos)
         self.pub = self.create_publisher(CMD, '/des_value', 10)
         self.create_timer(self.period, self.control)
 
-    def marker_cb(self, msg):
-        raw = np.array([msg.position.x, msg.position.y, msg.position.z])
-        if not np.isfinite(raw).all() or raw[2] <= 0.0:
+        self.get_logger().info(
+            f'goal={self.goal:.2f}m | vmax(q1,q2)=({self.v1},{self.v2}) rad/s '
+            f'| amax=({self.a1},{self.a2}) rad/s² | enabled={self.enabled}'
+        )
+
+    def on_marker(self, msg):
+        pos = msg.position
+        raw = np.array([pos.x, pos.y, pos.z], dtype=float)
+        if not np.isfinite(raw).all() or raw[2] <= 0:
             return
 
         now = time.monotonic()
-        if self.marker is None or now - self.marker_time > self.timeout:
+        if now - self.marker_time >= TIMEOUT:
             self.marker = raw
+            self.holding = self.upper_centered = False
         else:
-            alpha = np.array([self.alpha_xy, self.alpha_xy, self.alpha_z])
-            self.marker = alpha * raw + (1.0 - alpha) * self.marker
+            self.marker += self.alpha * (raw - self.marker)
         self.marker_time = now
 
-    def robot_cb(self, msg):
+    def on_state(self, msg):
         raw = np.array([msg.qpos1, msg.qpos2], dtype=float)
         if not np.isfinite(raw).all():
             return
 
-        if self.last_raw is None:
-            self.q = raw.copy()
+        now = time.monotonic()
+        if self.q is None:
+            self.q = raw
         else:
-            self.q += (raw - self.last_raw + math.pi) % math.tau - math.pi
+            self.q += (raw - self.q + math.pi) % math.tau - math.pi
 
-        self.last_raw = raw
-        self.state_time = time.monotonic()
+        if now - self.state_time >= TIMEOUT:
+            self.target = self.q.copy()
+            self.velocity.fill(0.0)
+            self.q1_dist = 0.0
+            self.holding = self.upper_centered = False
+            self.log_sample = None
+        self.state_time = now
 
-    def camera_cb(self, msg):
+    def on_camera(self, msg):
         fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
         self.camera = None
-        if fx > 0 and msg.width > 0 and np.isfinite([fx, cx, tx]).all():
-            self.camera = (fx, cx, tx, (msg.width - 1) / 2)
+        if msg.width > 0 and fx > 0 and np.isfinite([fx, cx, tx]).all():
+            self.camera = fx, cx, tx, (msg.width - 1) / 2
 
-    def upper_angle(self, x, z):
-        """두 번째 코드의 윗축 좌우 오차와 중앙 감속."""
+    def upper_error(self, x, z):
+        # CameraInfo가 없으면 마커가 카메라 정면에 오도록 제어
         angle = math.atan2(x, z)
-        error = angle
-        enter = math.radians(0.4)
+        error, enter = angle, math.radians(0.4)
 
         if self.camera is not None:
             fx, cx, tx, center = self.camera
-            image_x = cx + (fx * x + tx) / z
-            error = image_x - center
-            enter = 3.0
+            image_x = cx + (fx*x + tx) / z
+            error, enter = image_x - center, 3.0
             angle = math.atan2(image_x - cx, fx) - math.atan2(center - cx, fx)
 
         band = enter * (1.3 if self.upper_centered else 1.0)
@@ -145,127 +155,118 @@ class CenterAlign(Node):
             return 0.0
 
         t = np.clip((abs(error) - enter) / (3.0 * enter), 0.0, 1.0)
-        return angle * t * t * (3.0 - 2.0 * t)
-
-    def wrap(self, angle):
-        if self.angle_mode == 'unsigned':
-            return angle % math.tau
-        if self.angle_mode == 'signed':
-            return (angle + math.pi) % math.tau - math.pi
-        return angle
+        return angle * t*t * (3.0 - 2.0*t)
 
     def control(self):
         now = time.monotonic()
+        dt = min(now - self.last_tick, 2.0 * self.period)
+        self.last_tick = now
 
-        if self.q is None or now - self.state_time > self.timeout:
-            self.target = None
-            self.velocity.fill(0.0)
-            self.base_velocity.fill(0.0)
-            self.q1_dist = 0.0
-            self.upper_centered = False
-            self.holding = False
+        if now - self.state_time >= TIMEOUT:
+            self.get_logger().warn('waiting_robot_state', throttle_duration_sec=1.0)
+            return
+        if dt <= 0:
             return
 
-        if self.target is None:
-            self.target = self.q.copy()
+        q1_raw = dist_raw = turn = ratio = 0.0
+        tracking = False
+        status = 'MARKER_LOST'
 
-        desired = np.zeros(2)
-        desired_q1_dist = 0.0
-        upper_turn = 0.0
-        ratio = 0.0
-        status = 'marker_lost'
+        if now - self.marker_time < TIMEOUT:
+            x, y, z = self.marker
+            distance = math.hypot(x, y, z)
+            dist_error = distance - self.goal
+            angle = math.atan2(x, z)
+            upper = self.upper_error(x, z)
+            bend = -(self.q[1] - Q2_STRAIGHT)
 
-        if self.marker is not None and now - self.marker_time <= self.timeout:
-            x, _, z = self.marker
-            angle_error = math.atan2(x, z)
-            dist_error = np.linalg.norm(self.marker) - self.target_distance
-            upper_error = self.upper_angle(x, z)
-
-            k = self.restart_scale if self.holding else 1.0
+            k = self.restart if self.holding else 1.0
             self.holding = (
-                abs(angle_error) < k * self.deadband_angle
-                and abs(dist_error) < k * self.deadband_dist
+                abs(angle) < k * self.angle_band
+                and abs(dist_error) < k * self.dist_band
             )
-            status = 'aligned' if self.holding else 'tracking'
 
             if not self.holding:
-                J = jacobian(self.q[1], self.marker)
-                rate = np.array([
-                    -self.kp * angle_error,
-                    -self.distance_kp * dist_error,
-                ])
-
-                # 열 0은 좌우 보정, 열 1은 거리 보정의 관절 속도 기여량.
-                # 두 열의 합은 첫 번째 코드의 DLS 요구 속도와 같다.
-                parts = J.T @ np.linalg.solve(
-                    J @ J.T + self.damping**2 * np.eye(2),
-                    np.diag(rate),
+                q1_raw, dist_raw = lower_request(
+                    bend, self.marker, -self.kp * angle,
+                    -self.dist_kp * dist_error, self.damping,
                 )
-                desired = parts.sum(axis=1)
-                desired_q1_dist = parts[0, 1]
 
-            if not self.holding or (
+            tracking = not self.holding or (
                 self.camera is not None and not self.upper_centered
-            ):
-                upper_turn = AXIS_SIGN[1] * self.kp_q2 * upper_error
-                bend = AXIS_SIGN[1] * (self.q[1] - Q2_STRAIGHT)
+            )
+            if tracking:
+                turn = np.clip(-self.kp_q2 * upper, -self.v2, self.v2)
                 depth = max(z, 0.10)
                 ratio = (L1 * math.cos(bend) + L2 + depth) / (L2 + depth)
-                status = 'tracking'
+
+            state = 'TRACK' if tracking else 'ALIGNED'
+            status = f'{state} 거리={distance*100:.1f}cm'
         else:
-            self.upper_centered = False
-            self.holding = False
+            self.holding = self.upper_centered = False
 
-        # 아래축은 첫 번째 코드의 속도·가속도 계산을 따른다.
-        scale = max(1.0, np.max(np.abs(desired)) / self.max_velocity)
-        desired /= scale
+        # 아래축은 자기 요구량만 기준으로 속도와 가속도를 제한
+        scale = max(1.0, abs(q1_raw) / self.v1)
+        delta = q1_raw / scale - self.velocity[0]
+        ramp = max(1.0, abs(delta) / (self.a1 * dt))
+        self.velocity[0] += delta / ramp
+        self.q1_dist += (dist_raw / scale - self.q1_dist) / ramp
 
-        change = desired - self.base_velocity
-        accel = max(
-            1.0,
-            np.max(np.abs(change)) / (self.max_acceleration * self.period),
+        # 윗축은 좌우 정렬과 아래축 거리 이동의 시선 보상을 합산
+        q2_raw = turn - ratio * self.q1_dist
+        q2_goal = np.clip(q2_raw, -self.v2, self.v2)
+        step = self.a2 * dt * (1.0 if tracking else 1.5)
+        self.velocity[1] += np.clip(q2_goal - self.velocity[1], -step, step)
+
+        self.target = np.clip(
+            self.target + self.velocity * dt,
+            self.q - self.lead,
+            self.q + self.lead,
         )
-        self.base_velocity += change / accel
-        self.velocity[0] = self.base_velocity[0]
 
-        # 아래축의 거리 보정 성분에도 같은 제한을 적용한다.
-        self.q1_dist += (desired_q1_dist / scale - self.q1_dist) / accel
-
-        # 윗축 = 좌우 회전 + 아래축 거리 이동에 대한 반대 방향 보상
-        turn = np.clip(upper_turn, -self.vmax_q2, self.vmax_q2)
-        q2_request = np.clip(
-            turn - ratio * self.q1_dist, -self.vmax_q2, self.vmax_q2
-        )
-        step = self.amax_q2 * self.period
-        if status != 'tracking':
-            step *= 1.5
-        self.velocity[1] += np.clip(q2_request - self.velocity[1], -step, step)
-
-        lead = self.target + self.velocity * self.period - self.q
-        self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
+        cmd = self.target
+        if self.mode == 'signed':
+            cmd = (cmd + math.pi) % math.tau - math.pi
+        elif self.mode == 'unsigned':
+            cmd = cmd % math.tau
 
         if self.enabled:
             msg = CMD()
-            msg.q1des, msg.q2des = (float(self.wrap(a)) for a in self.target)
+            msg.q1des, msg.q2des = map(float, cmd)
             self.pub.publish(msg)
 
-        self.get_logger().info(
-            f'{status} | 아래={self.velocity[0]:+.2f} '
-            f'윗축={self.velocity[1]:+.2f} rad/s | '
-            f'q1des={self.target[0]:.3f} q2des={self.target[1]:.3f}',
-            throttle_duration_sec=0.5,
-        )
+        self.report(now, status, q1_raw, q2_raw)
+
+    def report(self, now, status, q1_raw, q2_raw):
+        # 같은 시간 구간의 목표각 변화율과 센서 실측각 변화율을 비교
+        if self.log_sample is not None:
+            then, old_target, old_q = self.log_sample
+            elapsed = now - then
+            if elapsed < 0.3:
+                return
+
+            cmd = (self.target - old_target) / elapsed
+            measured = (self.q - old_q) / elapsed
+            self.get_logger().info(
+                f'{status} | 요구/목표/실측 rad/s '
+                f'아래={q1_raw:+.2f}/{cmd[0]:+.2f}/{measured[0]:+.2f} '
+                f'위={q2_raw:+.2f}/{cmd[1]:+.2f}/{measured[1]:+.2f}'
+            )
+
+        self.log_sample = (now, self.target.copy(), self.q.copy())
 
 
 def main(args=None):
     rclpy.init(args=args)
-    node = CenterAlign()
+    node = None
     try:
+        node = CenterAlign()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        node.destroy_node()
+        if node is not None:
+            node.destroy_node()
         rclpy.try_shutdown()
 
 

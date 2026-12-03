@@ -17,40 +17,6 @@ Q2_STRAIGHT = -0.03125476
 AXIS_SIGN = np.array([-1.0, -1.0])
 
 
-def observation_jacobian(q2_sensor, marker, projection_shift):
-    """센서 기준 관절 속도를 마커의 좌우 각속도와 거리 변화율로 변환."""
-
-    x, y, z = marker
-
-    bend = AXIS_SIGN[1] * (q2_sensor - Q2_STRAIGHT)
-
-    right = np.array([
-        L1 * math.cos(bend) + L2,
-        L2
-    ])
-
-    forward = np.array([
-        L1 * math.sin(bend),
-        0.0
-    ])
-
-    dx = -right - z
-    dz = -forward + x
-
-    projected_x = x + projection_shift
-
-    angle_row = (
-        (z * dx - projected_x * dz)
-        / (projected_x**2 + z**2)
-    )
-
-    distance = math.hypot(x, y, z)
-
-    distance_row = -(x * right + z * forward) / distance
-
-    return np.vstack((angle_row, distance_row)) * AXIS_SIGN
-
-
 class CenterAlign(Node):
 
     def __init__(self):
@@ -70,17 +36,25 @@ class CenterAlign(Node):
             'target_distance', 0.35
         ).value
 
-        # [수정 1] 회전 속도 및 응답성 상향
+        # ==========================================
+        # [방법 1] 역할 분리형 직접 제어 파라미터
+        # ==========================================
         self.kp = self.declare_parameter(
-            'kp', 2.6
+            'kp', 2.2
         ).value
 
         self.distance_kp = self.declare_parameter(
-            'distance_kp', 1.3
+            'distance_kp', 2.5
         ).value
 
-        self.damping = self.declare_parameter(
-            'damping', 0.06
+        # 회전 시 아래축(q1) 분담 비율 (0.4 -> q1 40%, q2 60%)
+        self.q1_ang_ratio = self.declare_parameter(
+            'q1_ang_ratio', 0.4
+        ).value
+
+        # 거리 조절용 최대 관절 속도 (회전 속도 보호)
+        self.max_dist_vel = self.declare_parameter(
+            'max_dist_vel', 0.35
         ).value
 
         self.max_velocity = self.declare_parameter(
@@ -99,7 +73,6 @@ class CenterAlign(Node):
             'deadband_px', 3.0
         ).value
 
-        # [수정 2] 마커 xy 노이즈 떨림 완화 (0.45 -> 0.30)
         self.alpha_xy = self.declare_parameter(
             'alpha_xy', 0.30
         ).value
@@ -108,10 +81,6 @@ class CenterAlign(Node):
             'alpha_z', 0.15
         ).value
 
-        # ==========================================
-        # [수정 3] 재작동 시 52% 급점프 제거 (2.5 -> 1.3)
-        # 3.0px 정지 / 3.9px에서 2.8% 힘으로 부드럽게 재출발
-        # ==========================================
         self.center_exit_scale = self.declare_parameter(
             'center_exit_scale', 1.3
         ).value
@@ -128,9 +97,7 @@ class CenterAlign(Node):
             'camera_info_topic', '/camera/camera_info'
         ).value
 
-        if self.angle_mode not in (
-            'continuous', 'unsigned', 'signed'
-        ):
+        if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
             raise ValueError('Invalid command_angle_mode')
 
         for name in (
@@ -138,36 +105,28 @@ class CenterAlign(Node):
             'target_distance',
             'kp',
             'distance_kp',
-            'damping',
+            'max_dist_vel',
             'max_velocity',
             'max_acceleration',
             'max_lead',
             'deadband_px',
         ):
             value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f'{name} must be finite and positive')
 
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError(
-                    f'{name} must be finite and positive'
-                )
+        if not math.isfinite(self.q1_ang_ratio) or not (0.0 <= self.q1_ang_ratio <= 1.0):
+            raise ValueError('q1_ang_ratio must be in [0, 1]')
 
         for name in ('alpha_xy', 'alpha_z'):
             value = getattr(self, name)
-
-            if not math.isfinite(value) or not (
-                0.0 < value <= 1.0
-            ):
-                raise ValueError(
-                    f'{name} must be in (0, 1]'
-                )
+            if not math.isfinite(value) or not (0.0 < value <= 1.0):
+                raise ValueError(f'{name} must be in (0, 1]')
 
         if (
             not math.isfinite(self.center_exit_scale)
             or not math.isfinite(self.center_soft_scale)
-            or not (
-                1.0 < self.center_exit_scale
-                <= self.center_soft_scale
-            )
+            or not (1.0 < self.center_exit_scale <= self.center_soft_scale)
         ):
             raise ValueError('Invalid center scales')
 
@@ -191,36 +150,36 @@ class CenterAlign(Node):
             Pose,
             '/aruco/poses',
             self.marker_cb,
-            marker_qos
+            marker_qos,
         )
 
         self.create_subscription(
             CameraInfo,
             camera_topic,
             self.camera_cb,
-            qos_profile_sensor_data
+            qos_profile_sensor_data,
         )
 
         self.create_subscription(
             XYpos,
             '/robot_state',
             self.robot_cb,
-            qos_profile_sensor_data
+            qos_profile_sensor_data,
         )
 
         self.publisher = self.create_publisher(
             CMD,
             '/des_value',
-            10
+            10,
         )
 
         self.create_timer(
             self.period,
-            self.control
+            self.control,
         )
 
         self.get_logger().info(
-            f'center_align started | '
+            f'center_align [Direct Control] started | '
             f'period={self.period:.3f} s | '
             f'target={self.target_distance:.2f} m | '
             f'enabled={self.enabled}'
@@ -233,41 +192,27 @@ class CenterAlign(Node):
         self.at_distance = False
 
     def camera_cb(self, msg):
-
         fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
 
         if (
             msg.width <= 0
             or fx <= 0
-            or not all(
-                math.isfinite(v)
-                for v in (fx, cx, tx)
-            )
+            or not all(math.isfinite(v) for v in (fx, cx, tx))
         ):
             self.camera = None
             return
 
         center_x = (msg.width - 1) / 2.0
-
-        self.camera = (
-            fx,
-            cx,
-            tx,
-            center_x
-        )
+        self.camera = (fx, cx, tx, center_x)
 
     def marker_cb(self, msg):
-
         raw = (
             msg.position.x,
             msg.position.y,
-            msg.position.z
+            msg.position.z,
         )
 
-        if (
-            not all(math.isfinite(v) for v in raw)
-            or raw[2] <= 0.0
-        ):
+        if not all(math.isfinite(v) for v in raw) or raw[2] <= 0.0:
             return
 
         now = time.monotonic()
@@ -278,32 +223,19 @@ class CenterAlign(Node):
         )
 
         if timed_out or self.marker is None:
-
             self.marker = raw
-
         else:
-
             ox, oy, oz = self.marker
-
             self.marker = (
-                self.alpha_xy * raw[0]
-                + (1.0 - self.alpha_xy) * ox,
-
-                self.alpha_xy * raw[1]
-                + (1.0 - self.alpha_xy) * oy,
-
-                self.alpha_z * raw[2]
-                + (1.0 - self.alpha_z) * oz,
+                self.alpha_xy * raw[0] + (1.0 - self.alpha_xy) * ox,
+                self.alpha_xy * raw[1] + (1.0 - self.alpha_xy) * oy,
+                self.alpha_z * raw[2] + (1.0 - self.alpha_z) * oz,
             )
 
         self.marker_time = now
 
     def robot_cb(self, msg):
-
-        raw = np.array(
-            [msg.qpos1, msg.qpos2],
-            dtype=float
-        )
+        raw = np.array([msg.qpos1, msg.qpos2], dtype=float)
 
         if not np.isfinite(raw).all():
             return
@@ -311,99 +243,57 @@ class CenterAlign(Node):
         now = time.monotonic()
 
         if self.last_raw is None:
-
             self.q = raw.copy()
-
             self.get_logger().info(
                 f'시작 각도 | '
                 f'아래축={math.degrees(raw[0]):.2f}도 | '
                 f'윗축={math.degrees(raw[1]):.2f}도'
             )
-
         else:
-
-            delta = (
-                raw - self.last_raw + math.pi
-            ) % math.tau - math.pi
-
+            delta = (raw - self.last_raw + math.pi) % math.tau - math.pi
             self.q += delta
 
-        if (
-            self.state_time is None
-            or now - self.state_time >= self.timeout
-        ):
+        if self.state_time is None or now - self.state_time >= self.timeout:
             self.reset_tracking()
 
         self.last_raw = raw
         self.state_time = now
 
     def command_angle(self, angle):
-
         if self.angle_mode == 'unsigned':
             return angle % math.tau
-
         if self.angle_mode == 'signed':
-            return (
-                angle + math.pi
-            ) % math.tau - math.pi
-
+            return (angle + math.pi) % math.tau - math.pi
         return angle
 
     def soft_center_gain(self, error, enter, soft):
-
         error = abs(error)
-
         if error <= enter:
             return 0.0
-
         if error >= soft:
             return 1.0
 
         t = (error - enter) / (soft - enter)
-
         return t * t * (3.0 - 2.0 * t)
 
     def tracking_error(self):
-
         x, _, z = self.marker
-
-        scale = (
-            self.center_exit_scale
-            if self.centered
-            else 1.0
-        )
+        scale = self.center_exit_scale if self.centered else 1.0
 
         if self.camera is None:
-
             angle = math.atan2(x, z)
-
             enter = math.radians(0.4)
             exit_band = enter * scale
             soft_band = enter * self.center_soft_scale
 
             centered = abs(angle) <= exit_band
+            gain = self.soft_center_gain(angle, enter, soft_band)
+            effective_angle = 0.0 if centered else angle * gain
 
-            gain = self.soft_center_gain(
-                angle,
-                enter,
-                soft_band
-            )
-
-            effective_angle = (
-                0.0 if centered
-                else angle * gain
-            )
-
-            return (
-                effective_angle,
-                centered,
-                f'{math.degrees(angle):+.2f} deg'
-            )
+            return effective_angle, centered, f'{math.degrees(angle):+.2f} deg'
 
         fx, cx, tx, center_x = self.camera
-
         image_x = cx + (fx * x + tx) / z
-
         pixel_error = image_x - center_x
 
         if not math.isfinite(pixel_error):
@@ -419,225 +309,117 @@ class CenterAlign(Node):
         soft_band = enter * self.center_soft_scale
 
         centered = abs(pixel_error) <= exit_band
+        gain = self.soft_center_gain(pixel_error, enter, soft_band)
+        effective_angle = 0.0 if centered else angle * gain
 
-        gain = self.soft_center_gain(
-            pixel_error,
-            enter,
-            soft_band
-        )
-
-        effective_angle = (
-            0.0 if centered
-            else angle * gain
-        )
-
-        return (
-            effective_angle,
-            centered,
-            f'{pixel_error:+.1f} px'
-        )
+        return effective_angle, centered, f'{pixel_error:+.1f} px'
 
     def brake(self, dt):
-
         if self.target is None:
             self.target = self.q.copy()
 
         if not np.any(self.velocity):
             return
 
-        # [수정 4] 정지 시 오버슈트 방지를 위해 감속력 1.5배 적용
         max_change = 1.5 * self.max_acceleration * dt
-
         change = -self.velocity
 
         if max_change > 0.0:
-
-            scale = max(
-                1.0,
-                np.max(np.abs(change)) / max_change
-            )
-
+            scale = max(1.0, np.max(np.abs(change)) / max_change)
             self.velocity += change / scale
 
             if np.max(np.abs(self.velocity)) < 1e-4:
                 self.velocity.fill(0.0)
-
         else:
-
             self.velocity.fill(0.0)
 
-        lead = (
-            self.target
-            + self.velocity * dt
-            - self.q
-        )
-
-        self.target = self.q + np.clip(
-            lead,
-            -self.max_lead,
-            self.max_lead
-        )
+        lead = self.target + self.velocity * dt - self.q
+        self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
 
     def track(self, angle_error, distance_error, dt):
-
         if self.target is None:
             self.target = self.q.copy()
 
-        shift = (
-            self.camera[2] / self.camera[0]
-            if self.camera
-            else 0.0
-        )
+        # 1) 좌우 회전 제어 (오른쪽 마커 -> 양의 기구학 회전 방향)
+        theta_dot_ang = 0.0 if self.centered else self.kp * angle_error
+        theta1_ang = self.q1_ang_ratio * theta_dot_ang
+        theta2_ang = (1.0 - self.q1_ang_ratio) * theta_dot_ang
 
-        jacobian = observation_jacobian(
-            self.q[1],
-            self.marker,
-            shift
-        )
-
+        # 2) 거리 제어 (역행렬 대신 sin(bend) 곱셈 + 윗축 시선 보상)
         if self.at_distance:
-
-            j_ang = jacobian[0:1, :]
-
-            rate_ang = np.array([
-                0.0 if self.centered
-                else -self.kp * angle_error
-            ])
-
-            desired_velocity = (
-                j_ang.T @ np.linalg.solve(
-                    j_ang @ j_ang.T
-                    + self.damping**2 * np.eye(1),
-                    rate_ang,
-                )
-            )
-
+            theta1_dist = 0.0
+            theta2_dist = 0.0
         else:
-
             dist_eff = math.copysign(
-                max(
-                    0.0,
-                    abs(distance_error) - 0.012
-                ),
-                distance_error
+                max(0.0, abs(distance_error) - 0.012),
+                distance_error,
             )
+            bend = AXIS_SIGN[1] * (self.q[1] - Q2_STRAIGHT)
 
-            # [수정 5] 거리 제어 속도에 상한(0.10 m/s)을 두어 회전 속도 저하 방지
-            dist_rate = float(np.clip(
-                -self.distance_kp * dist_eff,
-                -0.10,
-                0.10
+            # 팔 굽힘 방향 자동 반영 + 특이점(bend≈0)에서 0으로 부드럽게 수렴
+            theta1_dist = float(np.clip(
+                self.distance_kp * dist_eff * math.sin(bend),
+                -self.max_dist_vel,
+                self.max_dist_vel,
             ))
 
-            rates = np.array([
-                0.0 if self.centered
-                else -self.kp * angle_error,
+            # 아래축이 거리를 조절할 때 카메라 시선이 틀어지지 않도록 윗축 반대 보상
+            z = max(self.marker[2], 0.10)
+            comp_ratio = (L1 * math.cos(bend) + L2 + z) / (L2 + z)
+            theta2_dist = -comp_ratio * theta1_dist
 
-                dist_rate,
-            ])
+        # 기구학 회전 속도를 센서 축 부호(AXIS_SIGN)로 변환
+        theta_dot = np.array([
+            theta1_ang + theta1_dist,
+            theta2_ang + theta2_dist,
+        ])
+        desired_velocity = theta_dot * AXIS_SIGN
 
-            desired_velocity = (
-                jacobian.T @ np.linalg.solve(
-                    jacobian @ jacobian.T
-                    + self.damping**2 * np.eye(2),
-                    rates,
-                )
-            )
-
+        # 최대 속도 제한
         speed_scale = max(
             1.0,
-            np.max(np.abs(desired_velocity))
-            / self.max_velocity
+            np.max(np.abs(desired_velocity)) / self.max_velocity,
         )
-
         desired_velocity /= speed_scale
 
+        # 가속도 제한
         change = desired_velocity - self.velocity
-
         max_change = self.max_acceleration * dt
-
         if max_change > 0.0:
-
-            accel_scale = max(
-                1.0,
-                np.max(np.abs(change)) / max_change
-            )
-
+            accel_scale = max(1.0, np.max(np.abs(change)) / max_change)
             self.velocity += change / accel_scale
 
-        lead = (
-            self.target
-            + self.velocity * dt
-            - self.q
-        )
-
-        self.target = self.q + np.clip(
-            lead,
-            -self.max_lead,
-            self.max_lead
-        )
+        # 선행 오차 제한
+        lead = self.target + self.velocity * dt - self.q
+        self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
 
     def control(self):
-
         now = time.monotonic()
-
-        dt = min(
-            now - self.last_tick,
-            2.0 * self.period
-        )
-
+        dt = min(now - self.last_tick, 2.0 * self.period)
         self.last_tick = now
 
-        if (
-            self.state_time is None
-            or now - self.state_time >= self.timeout
-        ):
-
+        if self.state_time is None or now - self.state_time >= self.timeout:
             self.reset_tracking()
-
             self.get_logger().warn(
                 'Waiting for fresh /robot_state',
                 throttle_duration_sec=1.0,
             )
-
             return
 
         detail = ''
 
-        if (
-            self.marker is None
-            or now - self.marker_time >= self.timeout
-        ):
-
+        if self.marker is None or now - self.marker_time >= self.timeout:
             self.centered = False
             self.at_distance = False
-
             self.brake(dt)
-
             status = 'marker_lost'
-
         else:
-
-            angle, self.centered, error_text = (
-                self.tracking_error()
-            )
-
+            angle, self.centered, error_text = self.tracking_error()
             distance = math.hypot(*self.marker)
+            distance_error = distance - self.target_distance
 
-            distance_error = (
-                distance - self.target_distance
-            )
-
-            # [수정 6] Z 노이즈로 인한 1x2 <-> 2x2 빈번한 전환 방지
-            # ±1.2cm 진입 정지 / ±2.0cm 이탈 재개
-            band = (
-                0.020 if self.at_distance
-                else 0.012
-            )
-
-            self.at_distance = (
-                abs(distance_error) <= band
-            )
+            band = 0.020 if self.at_distance else 0.012
+            self.at_distance = abs(distance_error) <= band
 
             detail = (
                 f' | error={error_text}'
@@ -645,46 +427,22 @@ class CenterAlign(Node):
             )
 
             if angle is None:
-
                 self.brake(dt)
-
                 status = 'invalid_projection'
-
             elif self.centered and self.at_distance:
-
                 self.brake(dt)
-
                 status = 'aligned'
-
             else:
+                self.track(angle, distance_error, dt)
+                status = 'tracking_pixel' if self.camera else 'tracking_pose'
 
-                self.track(
-                    angle,
-                    distance_error,
-                    dt
-                )
-
-                status = (
-                    'tracking_pixel'
-                    if self.camera
-                    else 'tracking_pose'
-                )
-
-        q1_des = self.command_angle(
-            self.target[0]
-        )
-
-        q2_des = self.command_angle(
-            self.target[1]
-        )
+        q1_des = self.command_angle(self.target[0])
+        q2_des = self.command_angle(self.target[1])
 
         if self.enabled:
-
             msg = CMD()
-
             msg.q1des = float(q1_des)
             msg.q2des = float(q2_des)
-
             self.publisher.publish(msg)
 
         self.get_logger().info(
@@ -696,26 +454,17 @@ class CenterAlign(Node):
 
 
 def main(args=None):
-
     rclpy.init(args=args)
-
     node = None
 
     try:
-
         node = CenterAlign()
-
         rclpy.spin(node)
-
     except KeyboardInterrupt:
-
         pass
-
     finally:
-
         if node is not None:
             node.destroy_node()
-
         rclpy.try_shutdown()
 
 

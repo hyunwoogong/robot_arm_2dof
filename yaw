@@ -59,7 +59,7 @@ class CenterAlign(Node):
         self.distance_kp = self.declare_parameter('distance_kp', 1.5).value
         self.damping = self.declare_parameter('damping', 0.08).value
 
-        self.max_velocity = self.declare_parameter('max_velocity', 0.65).value
+        self.max_velocity = self.declare_parameter('max_velocity', 0.90).value
         self.max_acceleration = self.declare_parameter('max_acceleration', 1.2).value
         self.max_lead = self.declare_parameter('max_lead', 0.20).value
 

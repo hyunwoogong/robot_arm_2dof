@@ -54,7 +54,7 @@ class CenterAlign(Node):
         self.timeout = 0.5
 
         # --- 제어 및 필터 파라미터 (실행 시 --ros-args -p 로 바로 튜닝 가능) ---
-        self.enabled = self.declare_parameter('enabled', False).value
+        self.enabled = self.declare_parameter('enabled', True).value
         self.period = self.declare_parameter('control_period', 0.02).value  # 기본 50Hz (기존 100Hz)
         self.target_distance = self.declare_parameter('target_distance', 0.35).value
         self.kp = self.declare_parameter('kp', 1.4).value

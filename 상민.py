@@ -48,16 +48,21 @@ class CenterAlign(Node):
         p = self.declare_parameter
         self.enabled = p('enabled', True).value
         self.target_distance = p('target_distance', 0.35).value   # [m]
-        self.kp = p('kp', 1.8).value                              # 중앙 정렬 게인
-        self.distance_kp = p('distance_kp', 1.5).value            # 거리 게인
+        self.kp = p('kp', 3.0).value                              # 중앙 정렬 게인
+        self.distance_kp = p('distance_kp', 2.5).value            # 거리 게인
         self.damping = p('damping', 0.08).value                   # DLS 감쇠 (특이점 보호)
-        self.max_velocity = p('max_velocity', 0.7).value          # [rad/s]
-        self.max_acceleration = p('max_acceleration', 1.5).value  # [rad/s²]
+        # 축별 속도·가속도 제한 [q1 아래축, q2 윗축(카메라)]
+        #   중앙 정렬은 주로 윗축 회전으로 이루어지므로 윗축에 더 큰 여유를 줌
+        self.max_velocity = np.array([p('max_velocity_q1', 0.9).value,
+                                      p('max_velocity_q2', 1.3).value])        # [rad/s]
+        self.max_acceleration = np.array([p('max_accel_q1', 4.0).value,
+                                          p('max_accel_q2', 6.0).value])       # [rad/s²]
         self.max_lead = p('max_lead', 0.2).value                  # 목표각-실제각 최대 [rad]
-        self.alpha_xy = p('alpha_xy', 0.45).value                 # EMA (좌우)
-        self.alpha_z = p('alpha_z', 0.2).value                    # EMA (거리)
+        self.alpha_xy = p('alpha_xy', 0.6).value                 # EMA (좌우)
+        self.alpha_z = p('alpha_z', 0.35).value                    # EMA (거리)
         self.deadband_angle = math.radians(p('deadband_deg', 0.5).value)
         self.deadband_dist = p('deadband_dist', 0.01).value       # [m]
+        self.restart_scale = p('restart_scale', 1.5).value        # 정지 후 재출발 = 데드밴드 × 이 값
         # 명령 각도 표현: continuous(연속) | unsigned(0~2π) | signed(-π~π)
         self.angle_mode = p('command_angle_mode', 'continuous').value
         if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
@@ -126,8 +131,8 @@ class CenterAlign(Node):
             angle_error = math.atan2(x, z)                          # 화면 중앙 대비 각도
             dist_error = float(np.linalg.norm(self.marker)) - self.target_distance
 
-            # 데드밴드 + 히스테리시스 (정지 중엔 2배를 넘어야 다시 움직임)
-            k = 2.0 if self.holding else 1.0
+            # 데드밴드 + 히스테리시스 (정지 중엔 restart_scale 배를 넘어야 다시 움직임)
+            k = self.restart_scale if self.holding else 1.0
             self.holding = (abs(angle_error) < k * self.deadband_angle
                             and abs(dist_error) < k * self.deadband_dist)
 
@@ -140,12 +145,12 @@ class CenterAlign(Node):
                 desired = J.T @ np.linalg.solve(J @ J.T + self.damping ** 2 * np.eye(2), rate)
                 status = 'tracking'
 
-        # 속도 제한 (두 관절 비율 유지)
-        desired /= max(1.0, np.max(np.abs(desired)) / self.max_velocity)
+        # 축별 속도 제한 (두 관절 비율 유지: 가장 많이 넘친 축 기준으로 함께 축소)
+        desired /= max(1.0, np.max(np.abs(desired) / self.max_velocity))
 
-        # 가속도 제한 → 출발·정지 모두 부드럽게 (정지 시 목표각을 되돌리지 않음)
+        # 축별 가속도 제한 → 출발·정지 모두 부드럽게 (정지 시 목표각을 되돌리지 않음)
         change = desired - self.velocity
-        self.velocity += change / max(1.0, np.max(np.abs(change)) / (self.max_acceleration * self.period))
+        self.velocity += change / max(1.0, np.max(np.abs(change) / (self.max_acceleration * self.period)))
 
         # 목표각 적분 + 선행 오차 제한 (모터가 뒤처져도 목표가 너무 앞서가지 않게)
         lead = self.target + self.velocity * self.period - self.q

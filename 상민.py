@@ -48,16 +48,20 @@ class CenterAlign(Node):
         p = self.declare_parameter
         self.enabled = p('enabled', True).value
         self.target_distance = p('target_distance', 0.35).value   # [m]
-        self.kp = p('kp', 1.5).value                              # 중앙 정렬 게인
+        self.kp = p('kp', 1.8).value                              # 중앙 정렬 게인
         self.distance_kp = p('distance_kp', 1.5).value            # 거리 게인
         self.damping = p('damping', 0.08).value                   # DLS 감쇠 (특이점 보호)
-        self.max_velocity = p('max_velocity', 0.5).value          # [rad/s]
+        self.max_velocity = p('max_velocity', 0.7).value          # [rad/s]
         self.max_acceleration = p('max_acceleration', 1.5).value  # [rad/s²]
         self.max_lead = p('max_lead', 0.2).value                  # 목표각-실제각 최대 [rad]
         self.alpha_xy = p('alpha_xy', 0.45).value                 # EMA (좌우)
         self.alpha_z = p('alpha_z', 0.2).value                    # EMA (거리)
-        self.deadband_angle = math.radians(p('deadband_deg', 0.3).value)
+        self.deadband_angle = math.radians(p('deadband_deg', 0.5).value)
         self.deadband_dist = p('deadband_dist', 0.01).value       # [m]
+        # 명령 각도 표현: continuous(연속) | unsigned(0~2π) | signed(-π~π)
+        self.angle_mode = p('command_angle_mode', 'continuous').value
+        if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
+            raise ValueError('Invalid command_angle_mode')
 
         self.period = 0.02
         self.timeout = 0.5
@@ -149,13 +153,22 @@ class CenterAlign(Node):
 
         if self.enabled:
             msg = CMD()
-            msg.q1des, msg.q2des = float(self.target[0]), float(self.target[1])
+            msg.q1des, msg.q2des = (float(self.wrap(a)) for a in self.target)
             self.pub.publish(msg)
 
         self.get_logger().info(
             f'{status} | v=[{self.velocity[0]:+.2f}, {self.velocity[1]:+.2f}] | '
             f'q1des={self.target[0]:.3f} q2des={self.target[1]:.3f}',
             throttle_duration_sec=0.5)
+
+
+    def wrap(self, angle):
+        """내부는 연속 각도로 계산하고, 보낼 때만 로봇이 받는 범위로 변환."""
+        if self.angle_mode == 'unsigned':
+            return angle % math.tau
+        if self.angle_mode == 'signed':
+            return (angle + math.pi) % math.tau - math.pi
+        return angle
 
 
 def main(args=None):

@@ -8,6 +8,7 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import Pose, PoseStamped, PointStamped
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from rcl_interfaces.msg import SetParametersResult
 from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import Float64MultiArray
 from twolink_msgs.msg import CMD, XYpos
@@ -132,18 +133,27 @@ class CenterAlign(Node):
         self.control_mode = self.declare_parameter('control_mode', 'jacobian').value  # 'jacobian' | 'ik'
         self.period = self.declare_parameter('control_period', 0.02).value
         self.target_distance = self.declare_parameter('target_distance', 0.35).value
-        self.kp = self.declare_parameter('kp', 1.4).value
-        self.distance_kp = self.declare_parameter('distance_kp', 1.5).value
-        self.ik_kp = self.declare_parameter('ik_kp', 1.5).value
-        self.damping = self.declare_parameter('damping', 0.08).value
+        # [속도 개선] 기존 값: kp 1.4 / distance_kp 1.5 / ik_kp 1.5 / damping 0.08
+        #             max_velocity 0.45 / max_acceleration 1.2 / max_lead 0.20
+        self.kp = self.declare_parameter('kp', 3.0).value
+        self.distance_kp = self.declare_parameter('distance_kp', 3.0).value
+        self.ik_kp = self.declare_parameter('ik_kp', 3.0).value
+        self.damping = self.declare_parameter('damping', 0.03).value
         self.damping_max = self.declare_parameter('damping_max', 0.15).value
         self.sigma_thresh = self.declare_parameter('sigma_thresh', 0.05).value
-        self.max_velocity = self.declare_parameter('max_velocity', 0.45).value
-        self.max_acceleration = self.declare_parameter('max_acceleration', 1.2).value
-        self.max_lead = self.declare_parameter('max_lead', 0.20).value
+        self.max_velocity = self.declare_parameter('max_velocity', 1.5).value
+        self.max_acceleration = self.declare_parameter('max_acceleration', 6.0).value
+        self.max_lead = self.declare_parameter('max_lead', 0.50).value
+        # [속도 개선] 선행 한도를 속도에 비례: lead = clip(|v| * lead_time, min_lead, max_lead)
+        #   빠를 때는 크게 앞서서 모터를 세게 돌리고, 멈출 때는 줄여서 지나치지 않게
+        self.lead_time = self.declare_parameter('lead_time', 0.25).value
+        self.min_lead = self.declare_parameter('min_lead', 0.05).value
+        # [속도 개선] 목표 직전 감속: v <= sqrt(2·decel·남은 관절 이동량) → 빨라도 지나치지 않게
+        self.decel = self.declare_parameter('decel', 3.0).value
         self.deadband_px = self.declare_parameter('deadband_px', 3.0).value
-        self.alpha_xy = self.declare_parameter('alpha_xy', 0.45).value
-        self.alpha_z = self.declare_parameter('alpha_z', 0.15).value
+        self.alpha_xy = self.declare_parameter('alpha_xy', 0.5).value
+        self.alpha_z = self.declare_parameter('alpha_z', 0.15).value              # ArUco 거리일 때
+        self.alpha_z_depth = self.declare_parameter('alpha_z_depth', 0.4).value   # RealSense 거리일 때
         self.use_depth_camera = self.declare_parameter('use_depth_camera', True).value
         self.angle_mode = self.declare_parameter('command_angle_mode', 'continuous').value
         camera_topic = self.declare_parameter(
@@ -159,13 +169,13 @@ class CenterAlign(Node):
         for name in (
             'period', 'target_distance', 'kp', 'distance_kp', 'ik_kp', 'damping',
             'damping_max', 'sigma_thresh', 'max_velocity', 'max_acceleration',
-            'max_lead', 'deadband_px',
+            'max_lead', 'lead_time', 'min_lead', 'decel', 'deadband_px',
         ):
             value = getattr(self, name)
             if not math.isfinite(value) or value <= 0:
                 raise ValueError(f'{name} must be finite and positive')
 
-        for name in ('alpha_xy', 'alpha_z'):
+        for name in ('alpha_xy', 'alpha_z', 'alpha_z_depth'):
             value = getattr(self, name)
             if not math.isfinite(value) or not (0.0 < value <= 1.0):
                 raise ValueError(f'{name} must be in (0, 1]')
@@ -213,11 +223,38 @@ class CenterAlign(Node):
         self.marker_base_pub = self.create_publisher(PointStamped, '/vs/marker_base', 10)
         self.debug_pub = self.create_publisher(Float64MultiArray, '/vs/debug', 10)
         self.create_timer(self.period, self.control)
+        self.add_on_set_parameters_callback(self.on_param_change)
 
         self.get_logger().info(
             f'center_align started | mode={self.control_mode} | period={self.period:.3f} s | '
-            f'target={self.target_distance:.2f} m | enabled={self.enabled}'
+            f'target={self.target_distance:.2f} m | enabled={self.enabled} | '
+            f'vmax={self.max_velocity:.2f} kp={self.kp:.1f} lead<={self.max_lead:.2f}'
         )
+
+    # 실행 중 ros2 param set 으로 바꾼 값을 바로 적용
+    LIVE_PARAMS = (
+        'enabled', 'control_mode', 'target_distance', 'kp', 'distance_kp', 'ik_kp',
+        'damping', 'damping_max', 'sigma_thresh', 'max_velocity', 'max_acceleration',
+        'max_lead', 'lead_time', 'min_lead', 'decel', 'deadband_px', 'alpha_xy', 'alpha_z',
+        'alpha_z_depth', 'use_depth_camera',
+    )
+
+    def on_param_change(self, params):
+        for p in params:
+            if p.name not in self.LIVE_PARAMS:
+                continue
+            v = p.value
+            if p.name == 'control_mode' and v not in ('jacobian', 'ik'):
+                return SetParametersResult(successful=False, reason="'jacobian' or 'ik'")
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                v = float(v)
+                if not math.isfinite(v) or v <= 0.0:
+                    return SetParametersResult(successful=False, reason=f'{p.name} must be > 0')
+                if p.name.startswith('alpha') and v > 1.0:
+                    return SetParametersResult(successful=False, reason='alpha must be <= 1')
+            setattr(self, p.name, v)
+            self.get_logger().info(f'파라미터 변경: {p.name} = {v}')
+        return SetParametersResult(successful=True)
 
     def reset_tracking(self):
         self.target = None
@@ -295,6 +332,7 @@ class CenterAlign(Node):
             self.marker_time is None
             or now - self.marker_time >= self.timeout
         )
+        alpha_z = self.alpha_z_depth if self.depth_used else self.alpha_z
 
         if timed_out or self.marker is None:
             self.marker = raw
@@ -303,7 +341,7 @@ class CenterAlign(Node):
             self.marker = (
                 self.alpha_xy * raw[0] + (1.0 - self.alpha_xy) * ox,
                 self.alpha_xy * raw[1] + (1.0 - self.alpha_xy) * oy,
-                self.alpha_z * raw[2] + (1.0 - self.alpha_z) * oz,
+                alpha_z * raw[2] + (1.0 - alpha_z) * oz,
             )
 
         self.marker_time = now
@@ -369,14 +407,23 @@ class CenterAlign(Node):
     # ==============================================
     # 감쇠 최소자승 (특이점 근처에서만 감쇠 증가)
     # ==============================================
-    def dls(self, J, rates):
+    def dls(self, J, rates, remaining=None):
         sv = np.linalg.svd(J, compute_uv=False)
         self.sigma = float(sv.min())
         lam2 = self.damping**2
         if self.sigma < self.sigma_thresh:
             lam2 += self.damping_max**2 * (1.0 - (self.sigma / self.sigma_thresh)**2)
         n = J.shape[0]
-        return J.T @ np.linalg.solve(J @ J.T + lam2 * np.eye(n), rates)
+        A = J @ J.T + lam2 * np.eye(n)
+        qdot = J.T @ np.linalg.solve(A, rates)
+        if remaining is not None:
+            # 남은 관절 이동량 Δq = J⁺·(남은 오차) 로 감속 상한 계산
+            dq_left = float(np.linalg.norm(J.T @ np.linalg.solve(A, remaining)))
+            v_cap = math.sqrt(2.0 * self.decel * dq_left)
+            v_norm = float(np.linalg.norm(qdot))
+            if v_norm > v_cap and v_norm > 1e-9:
+                qdot *= v_cap / v_norm
+        return qdot
 
     # ==============================================
     # 속도 → 목표각 (속도/가속도/선행 제한)
@@ -396,9 +443,10 @@ class CenterAlign(Node):
             accel_scale = max(1.0, np.max(np.abs(change)) / max_change)
             self.velocity += change / accel_scale
 
-        # 선행 오차 제한
+        # 선행 오차 제한 (속도에 비례: 빠를수록 크게, 멈출수록 작게)
+        lead_limit = np.clip(np.abs(self.velocity) * self.lead_time, self.min_lead, self.max_lead)
         lead = self.target + self.velocity * dt - self.q
-        self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
+        self.target = self.q + np.clip(lead, -lead_limit, lead_limit)
 
     def brake(self, dt):
         """속도를 0으로 급정지시키지 않고 가속도 제한 내에서 부드럽게 감속 정지."""
@@ -422,14 +470,16 @@ class CenterAlign(Node):
         jacobian = observation_jacobian(self.q, self.marker, shift)
         angle_rate = 0.0 if self.centered else -self.kp * angle_error
 
+        angle_left = 0.0 if self.centered else -angle_error
+
         if self.at_distance:
             # 거리가 이미 맞으면 각도 행만 풀어 두 축이 같은 방향으로 부드럽게 회전
-            return self.dls(jacobian[0:1, :], np.array([angle_rate]))
+            return self.dls(jacobian[0:1, :], np.array([angle_rate]), np.array([angle_left]))
 
         # 거리 데드밴드(1cm) 초과분만 속도로 변환
         dist_eff = math.copysign(max(0.0, abs(distance_error) - 0.010), distance_error)
         rates = np.array([angle_rate, -self.distance_kp * dist_eff])
-        return self.dls(jacobian, rates)
+        return self.dls(jacobian, rates, np.array([angle_left, -dist_eff]))
 
     def track_ik(self):
         """정기구학 → 마커 베이스 좌표 → 역기구학 목표각 → 관절 P제어"""

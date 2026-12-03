@@ -10,6 +10,7 @@ from sensor_msgs.msg import CameraInfo
 from twolink_msgs.msg import CMD, XYpos
 
 L1 = 0.143
+L2 = 0.115
 Q2_STRAIGHT = -0.03125476
 AXIS_SIGN = np.array([-1.0, -1.0])
 
@@ -26,22 +27,22 @@ class CenterAlign(Node):
         self.target_distance = p('target_distance', 0.35)
         self.angle_mode = p('command_angle_mode', 'continuous')
 
-        # 하단 축(q1) 독립 파라미터: 좌우 추종 + 앞뒤 거리
-        self.kp_q1 = p('kp_q1', 1.70)
-        self.distance_kp = p('distance_kp', 2.2)
-        self.max_dist_vel = p('max_dist_vel', 0.75)
-
-        # 상단 축(q2) 독립 파라미터: 오직 화면 중앙 정렬 전담
-        self.kp_q2 = p('kp_q2', 1.45)
-
-        self.max_vel = np.array([p('max_velocity_q1', 1.30), p('max_velocity_q2', 1.05)])
+        # 좌우 제어: 합산 루프 게인 안정화 + 중앙 착지 감속 구간 확장
+        self.kp_q1 = p('kp_q1', 1.25)
+        self.kp_q2 = p('kp_q2', 0.95)
+        self.max_vel = np.array([p('max_velocity_q1', 1.20), p('max_velocity_q2', 0.95)])
         self.max_accel = np.array([p('max_accel_q1', 3.5), p('max_accel_q2', 2.8)])
-        self.max_lead = p('max_lead', 0.20)
-        self.deadband_px = p('deadband_px', 3.0)
-        self.center_exit_scale = p('center_exit_scale', 1.3)
-        self.center_soft_scale = p('center_soft_scale', 4.0)
-        self.alpha_xy = p('alpha_xy', 0.30)
-        self.alpha_z = p('alpha_z', 0.35)
+        self.max_lead = p('max_lead', 0.10)  # 선행 오버슈트 축소 (0.20 -> 0.10)
+
+        self.deadband_px = p('deadband_px', 4.0)
+        self.center_exit_scale = p('center_exit_scale', 1.4)
+        self.center_soft_scale = p('center_soft_scale', 8.0)  # 4px ~ 32px 부드럽게 감속 착지
+        self.alpha_xy = p('alpha_xy', 0.35)
+
+        # 앞뒤 제어: 급발진 방지 + 일직선 탈출 유지
+        self.distance_kp = p('distance_kp', 0.90)
+        self.max_dist_vel = p('max_dist_vel', 0.45)
+        self.alpha_z = p('alpha_z', 0.22)
         self.min_bend = math.radians(p('min_bend_deg', 6.0))
         self.elbow_sign = float(p('default_elbow_sign', 1.0))
 
@@ -61,7 +62,7 @@ class CenterAlign(Node):
         self.publisher = self.create_publisher(CMD, '/des_value', 10)
         self.create_timer(self.period, self.control)
 
-        self.get_logger().info('center_align [Method B: Fully Decoupled Axes] started')
+        self.get_logger().info('center_align [Anti-Hunting] started')
 
     def reset_tracking(self):
         self.target = None
@@ -105,7 +106,7 @@ class CenterAlign(Node):
         if self.last_raw is None:
             self.q = raw.copy()
             bend0 = self.normalized_bend()
-            if abs(bend0) > math.radians(3.0):
+            if abs(bend0) > math.radians(10.0):
                 self.elbow_sign = 1.0 if bend0 >= 0.0 else -1.0
         else:
             self.q += (raw - self.last_raw + math.pi) % math.tau - math.pi
@@ -138,7 +139,7 @@ class CenterAlign(Node):
 
         if self.camera is None:
             angle = math.atan2(x, z)
-            enter = math.radians(0.4)
+            enter = math.radians(0.5)
             centered = abs(angle) <= enter * scale
             eff = 0.0 if centered else angle * self.soft_gain(angle, enter, enter * self.center_soft_scale)
             return eff, centered, f'{math.degrees(angle):+.2f} deg'
@@ -155,48 +156,73 @@ class CenterAlign(Node):
         eff = 0.0 if centered else angle * self.soft_gain(px_err, enter, enter * self.center_soft_scale)
         return eff, centered, f'{px_err:+.1f} px'
 
-    def step_axis(self, idx, desired_vel, dt, brake=False):
-        """단일 축(0: 하단, 1: 상단)을 상대 축과 무관하게 독립 적분."""
-        if brake and self.velocity[idx] == 0.0:
+    def step_motion(self, desired_vel, dt, brake=False):
+        if self.target is None:
+            self.target = self.q.copy()
+        if brake and not np.any(self.velocity):
             return
 
-        des = float(np.clip(desired_vel, -self.max_vel[idx], self.max_vel[idx]))
-        max_ch = self.max_accel[idx] * dt * (1.5 if brake else 1.0)
-        self.velocity[idx] += float(np.clip(des - self.velocity[idx], -max_ch, max_ch))
+        desired_vel = np.clip(desired_vel, -self.max_vel, self.max_vel)
+        max_change = self.max_accel * dt * (2.0 if brake else 1.0)
+        self.velocity += np.clip(desired_vel - self.velocity, -max_change, max_change)
 
-        if brake and abs(self.velocity[idx]) < 1e-4:
-            self.velocity[idx] = 0.0
+        if brake:
+            self.velocity[np.abs(self.velocity) < 1e-4] = 0.0
 
-        lead = self.target[idx] + self.velocity[idx] * dt - self.q[idx]
-        self.target[idx] = self.q[idx] + float(np.clip(lead, -self.max_lead, self.max_lead))
+        # [핵심] 정지·방향 반전 시 앞선 target 선행 오차(lead)를 즉시 감쇠해 오버슈트 차단
+        for i in range(2):
+            lead_i = self.target[i] - self.q[i]
+            if brake:
+                lead_i *= 0.70
+            elif lead_i * desired_vel[i] < 0.0:
+                lead_i *= 0.40
+            lead_i += self.velocity[i] * dt
+            self.target[i] = self.q[i] + float(np.clip(lead_i, -self.max_lead, self.max_lead))
 
-    def compute_q1_vel(self, angle_error, distance_error):
-        """하단 축(q1) 독립 제어: 좌우 추종 + 앞뒤 거리."""
-        t1_ang = 0.0 if self.centered else self.kp_q1 * angle_error
+    def compute_velocity(self, angle_error, distance_error):
+        # 1) 좌우 회전 속도
+        if self.centered:
+            vel_ang = np.zeros(2)
+        else:
+            vel_ang = np.array([self.kp_q1 * angle_error, self.kp_q2 * angle_error]) * AXIS_SIGN
 
+        # 2) 앞뒤 거리 속도 (완충 구간 + 보상 비율 유지)
         bend = self.normalized_bend()
-        if abs(bend) > math.radians(6.0):
+        if abs(bend) > math.radians(10.0):
             self.elbow_sign = 1.0 if bend >= 0.0 else -1.0
 
-        dist_enter = 0.010
-        t1_dist = 0.0
-        if not self.at_distance and abs(distance_error) > dist_enter:
-            dist_eff = math.copysign(abs(distance_error) - dist_enter, distance_error)
-            if not (dist_eff > 0.0 and abs(bend) <= self.min_bend):
-                fold_dir = math.copysign(1.0, bend) if abs(bend) > math.radians(3.0) else self.elbow_sign
-                eff_sin = max(abs(math.sin(bend)), 0.35)
-                raw_t1 = (self.distance_kp * dist_eff / (L1 * eff_sin)) * fold_dir
+        dist_enter = 0.012
+        dist_abs = abs(distance_error)
+        if self.at_distance or dist_abs <= dist_enter or self.distance_kp <= 0.0:
+            vel_dist = np.zeros(2)
+        else:
+            dist_eff = math.copysign(dist_abs - dist_enter, distance_error)
+            if dist_eff > 0.0 and abs(bend) <= self.min_bend:
+                vel_dist = np.zeros(2)
+            else:
+                # 1.2cm ~ 4.0cm 구간 부드럽게 출발
+                d_gain = self.soft_gain(dist_abs, dist_enter, 0.040)
+                fold_dir = math.copysign(1.0, bend) if abs(bend) > math.radians(10.0) else self.elbow_sign
+                eff_sin = max(abs(math.sin(bend)), 0.45)
+                raw_t1 = (self.distance_kp * dist_eff * d_gain / (L1 * eff_sin)) * fold_dir
 
                 if dist_eff > 0.0:
                     raw_t1 *= min(1.0, (abs(bend) - self.min_bend) / math.radians(10.0))
 
-                t1_dist = float(np.clip(raw_t1, -self.max_dist_vel, self.max_dist_vel))
+                t1 = float(np.clip(raw_t1, -self.max_dist_vel, self.max_dist_vel))
+                z = max(self.marker[2], 0.10)
+                t2 = -((L1 * math.cos(bend) + L2 + z) / (L2 + z)) * t1
 
-        return (t1_ang + t1_dist) * AXIS_SIGN[0]
+                # 시선 보상 비율(t1:t2)이 깨지지 않도록 상단 축 기준 비례 제한
+                t2_limit = 0.65 * self.max_vel[1]
+                if abs(t2) > t2_limit:
+                    ratio = t2_limit / abs(t2)
+                    t1 *= ratio
+                    t2 *= ratio
 
-    def compute_q2_vel(self, angle_error):
-        """상단 축(q2) 독립 제어: 오직 카메라 중앙 정렬만 담당."""
-        return (0.0 if self.centered else self.kp_q2 * angle_error) * AXIS_SIGN[1]
+                vel_dist = np.array([t1, t2]) * AXIS_SIGN
+
+        return vel_ang + vel_dist
 
     def control(self):
         now = time.monotonic()
@@ -208,37 +234,27 @@ class CenterAlign(Node):
             self.get_logger().warn('Waiting for fresh /robot_state', throttle_duration_sec=1.0)
             return
 
-        if self.target is None:
-            self.target = self.q.copy()
-
         detail = ''
         if self.marker is None or now - self.marker_time >= self.timeout:
             self.centered = False
             self.at_distance = False
-            self.step_axis(0, 0.0, dt, brake=True)
-            self.step_axis(1, 0.0, dt, brake=True)
+            self.step_motion(np.zeros(2), dt, brake=True)
             status = 'marker_lost'
         else:
             angle, self.centered, err_txt = self.tracking_error()
             dist = math.hypot(*self.marker)
             dist_err = dist - self.target_distance
-            self.at_distance = abs(dist_err) <= (0.015 if self.at_distance else 0.010)
+            self.at_distance = abs(dist_err) <= (0.018 if self.at_distance else 0.012)
 
             bend_deg = math.degrees(self.normalized_bend())
             detail = f' | err={err_txt} | dist={dist:.3f}m | bend={bend_deg:+.1f}deg'
 
-            if angle is None:
-                self.step_axis(0, 0.0, dt, brake=True)
-                self.step_axis(1, 0.0, dt, brake=True)
-                status = 'invalid'
+            if angle is None or (self.centered and self.at_distance):
+                self.step_motion(np.zeros(2), dt, brake=True)
+                status = 'invalid' if angle is None else 'aligned'
             else:
-                # 각 축의 정지(brake) 여부까지 완전히 독립 판단
-                q1_stop = self.centered and self.at_distance
-                q2_stop = self.centered
-
-                self.step_axis(0, 0.0 if q1_stop else self.compute_q1_vel(angle, dist_err), dt, brake=q1_stop)
-                self.step_axis(1, 0.0 if q2_stop else self.compute_q2_vel(angle), dt, brake=q2_stop)
-                status = 'aligned' if (q1_stop and q2_stop) else 'tracking'
+                self.step_motion(self.compute_velocity(angle, dist_err), dt)
+                status = 'tracking'
 
         q1_des = self.command_angle(self.target[0])
         q2_des = self.command_angle(self.target[1])

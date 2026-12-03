@@ -1,0 +1,269 @@
+import math
+import time
+
+import numpy as np
+import rclpy
+from geometry_msgs.msg import Pose
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo
+from twolink_msgs.msg import CMD, XYpos
+
+L1 = 0.143
+L2 = 0.115
+Q2_STRAIGHT = -0.03125476
+AXIS_SIGN = np.array([-1.0, -1.0])
+
+
+class CenterAlign(Node):
+
+    def __init__(self):
+        super().__init__('center_align')
+        p = lambda name, val: self.declare_parameter(name, val).value
+
+        self.timeout = 0.5
+        self.enabled = p('enabled', True)
+        self.period = p('control_period', 0.02)
+        self.target_distance = p('target_distance', 0.35)
+        self.angle_mode = p('command_angle_mode', 'continuous')
+
+        # 좌우 제어 (기존 유지)
+        self.kp_q1 = p('kp_q1', 1.70)
+        self.kp_q2 = p('kp_q2', 1.32)
+        self.max_vel = np.array([p('max_velocity_q1', 1.30), p('max_velocity_q2', 0.95)])
+        self.max_accel = np.array([p('max_accel_q1', 3.5), p('max_accel_q2', 2.5)])
+        self.max_lead = p('max_lead', 0.20)
+        self.deadband_px = p('deadband_px', 3.0)
+        self.center_exit_scale = p('center_exit_scale', 1.3)
+        self.center_soft_scale = p('center_soft_scale', 4.0)
+        self.alpha_xy = p('alpha_xy', 0.30)
+
+        # 앞뒤 거리 제어 + 완전 펴짐 탈출
+        self.distance_kp = p('distance_kp', 2.2)
+        self.max_dist_vel = p('max_dist_vel', 0.75)
+        self.alpha_z = p('alpha_z', 0.35)
+        self.min_bend = math.radians(p('min_bend_deg', 6.0))
+        self.elbow_sign = float(p('default_elbow_sign', 1.0))
+
+        self.camera = None
+        self.marker = None
+        self.marker_time = None
+        self.state_time = None
+        self.q = None
+        self.last_raw = None
+        self.last_tick = time.monotonic()
+        self.reset_tracking()
+
+        marker_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, marker_qos)
+        self.create_subscription(CameraInfo, p('camera_info_topic', '/camera/camera_info'), self.camera_cb, qos_profile_sensor_data)
+        self.create_subscription(XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data)
+        self.publisher = self.create_publisher(CMD, '/des_value', 10)
+        self.create_timer(self.period, self.control)
+
+        self.get_logger().info('center_align [Method A: Independent Limits] started')
+
+    def reset_tracking(self):
+        self.target = None
+        self.velocity = np.zeros(2)
+        self.centered = False
+        self.at_distance = False
+
+    def normalized_bend(self):
+        return ((AXIS_SIGN[1] * (self.q[1] - Q2_STRAIGHT)) + math.pi) % math.tau - math.pi
+
+    def camera_cb(self, msg):
+        fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
+        if msg.width <= 0 or fx <= 0 or not all(math.isfinite(v) for v in (fx, cx, tx)):
+            self.camera = None
+            return
+        self.camera = (fx, cx, tx, (msg.width - 1) / 2.0)
+
+    def marker_cb(self, msg):
+        raw = (msg.position.x, msg.position.y, msg.position.z)
+        if not all(math.isfinite(v) for v in raw) or raw[2] <= 0.0:
+            return
+
+        now = time.monotonic()
+        if self.marker is None or self.marker_time is None or now - self.marker_time >= self.timeout:
+            self.marker = raw
+        else:
+            ox, oy, oz = self.marker
+            self.marker = (
+                self.alpha_xy * raw[0] + (1.0 - self.alpha_xy) * ox,
+                self.alpha_xy * raw[1] + (1.0 - self.alpha_xy) * oy,
+                self.alpha_z * raw[2] + (1.0 - self.alpha_z) * oz,
+            )
+        self.marker_time = now
+
+    def robot_cb(self, msg):
+        raw = np.array([msg.qpos1, msg.qpos2], dtype=float)
+        if not np.isfinite(raw).all():
+            return
+
+        now = time.monotonic()
+        if self.last_raw is None:
+            self.q = raw.copy()
+            bend0 = self.normalized_bend()
+            if abs(bend0) > math.radians(3.0):
+                self.elbow_sign = 1.0 if bend0 >= 0.0 else -1.0
+        else:
+            self.q += (raw - self.last_raw + math.pi) % math.tau - math.pi
+
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
+
+        self.last_raw = raw
+        self.state_time = now
+
+    def command_angle(self, angle):
+        if self.angle_mode == 'unsigned':
+            return angle % math.tau
+        if self.angle_mode == 'signed':
+            return (angle + math.pi) % math.tau - math.pi
+        return angle
+
+    def soft_gain(self, error, enter, soft):
+        e = abs(error)
+        if e <= enter:
+            return 0.0
+        if e >= soft:
+            return 1.0
+        t = (e - enter) / (soft - enter)
+        return t * t * (3.0 - 2.0 * t)
+
+    def tracking_error(self):
+        x, _, z = self.marker
+        scale = self.center_exit_scale if self.centered else 1.0
+
+        if self.camera is None:
+            angle = math.atan2(x, z)
+            enter = math.radians(0.4)
+            centered = abs(angle) <= enter * scale
+            eff = 0.0 if centered else angle * self.soft_gain(angle, enter, enter * self.center_soft_scale)
+            return eff, centered, f'{math.degrees(angle):+.2f} deg'
+
+        fx, cx, tx, center_x = self.camera
+        image_x = cx + (fx * x + tx) / z
+        px_err = image_x - center_x
+        if not math.isfinite(px_err):
+            return None, False, 'invalid'
+
+        angle = math.atan2(image_x - cx, fx) - math.atan2(center_x - cx, fx)
+        enter = self.deadband_px
+        centered = abs(px_err) <= enter * scale
+        eff = 0.0 if centered else angle * self.soft_gain(px_err, enter, enter * self.center_soft_scale)
+        return eff, centered, f'{px_err:+.1f} px'
+
+    def step_motion(self, desired_vel, dt, brake=False):
+        if self.target is None:
+            self.target = self.q.copy()
+        if brake and not np.any(self.velocity):
+            return
+
+        # 축별 독립 속도·가속도 클램핑 (상단축 제한이 하단축에 영향 없음)
+        desired_vel = np.clip(desired_vel, -self.max_vel, self.max_vel)
+        max_change = self.max_accel * dt * (1.5 if brake else 1.0)
+        self.velocity += np.clip(desired_vel - self.velocity, -max_change, max_change)
+
+        if brake:
+            self.velocity[np.abs(self.velocity) < 1e-4] = 0.0
+
+        lead = self.target + self.velocity * dt - self.q
+        self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
+
+    def compute_velocity(self, angle_error, distance_error):
+        # 1) 좌우 회전 속도
+        if self.centered:
+            theta_ang = np.zeros(2)
+        else:
+            theta_ang = np.array([self.kp_q1 * angle_error, self.kp_q2 * angle_error])
+
+        # 2) 앞뒤 거리 속도 + 시선 보상
+        bend = self.normalized_bend()
+        if abs(bend) > math.radians(6.0):
+            self.elbow_sign = 1.0 if bend >= 0.0 else -1.0
+
+        dist_enter = 0.010
+        if self.at_distance or abs(distance_error) <= dist_enter:
+            theta_dist = np.zeros(2)
+        else:
+            dist_eff = math.copysign(abs(distance_error) - dist_enter, distance_error)
+            if dist_eff > 0.0 and abs(bend) <= self.min_bend:
+                theta_dist = np.zeros(2)
+            else:
+                fold_dir = math.copysign(1.0, bend) if abs(bend) > math.radians(3.0) else self.elbow_sign
+                eff_sin = max(abs(math.sin(bend)), 0.35)
+                raw_t1 = (self.distance_kp * dist_eff / (L1 * eff_sin)) * fold_dir
+
+                if dist_eff > 0.0:
+                    raw_t1 *= min(1.0, (abs(bend) - self.min_bend) / math.radians(10.0))
+
+                t1 = float(np.clip(raw_t1, -self.max_dist_vel, self.max_dist_vel))
+                z = max(self.marker[2], 0.10)
+                t2 = -((L1 * math.cos(bend) + L2 + z) / (L2 + z)) * t1
+                theta_dist = np.array([t1, t2])
+
+        return (theta_ang + theta_dist) * AXIS_SIGN
+
+    def control(self):
+        now = time.monotonic()
+        dt = min(now - self.last_tick, 2.0 * self.period)
+        self.last_tick = now
+
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
+            self.get_logger().warn('Waiting for fresh /robot_state', throttle_duration_sec=1.0)
+            return
+
+        detail = ''
+        if self.marker is None or now - self.marker_time >= self.timeout:
+            self.centered = False
+            self.at_distance = False
+            self.step_motion(np.zeros(2), dt, brake=True)
+            status = 'marker_lost'
+        else:
+            angle, self.centered, err_txt = self.tracking_error()
+            dist = math.hypot(*self.marker)
+            dist_err = dist - self.target_distance
+            self.at_distance = abs(dist_err) <= (0.015 if self.at_distance else 0.010)
+
+            bend_deg = math.degrees(self.normalized_bend())
+            detail = f' | err={err_txt} | dist={dist:.3f}m | bend={bend_deg:+.1f}deg'
+
+            if angle is None or (self.centered and self.at_distance):
+                self.step_motion(np.zeros(2), dt, brake=True)
+                status = 'invalid' if angle is None else 'aligned'
+            else:
+                self.step_motion(self.compute_velocity(angle, dist_err), dt)
+                status = 'tracking'
+
+        q1_des = self.command_angle(self.target[0])
+        q2_des = self.command_angle(self.target[1])
+
+        if self.enabled:
+            msg = CMD()
+            msg.q1des = float(q1_des)
+            msg.q2des = float(q2_des)
+            self.publisher.publish(msg)
+
+        self.get_logger().info(
+            f'{status}{detail} | q1={q1_des:.3f} q2={q2_des:.3f}',
+            throttle_duration_sec=0.2,
+        )
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = CenterAlign()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

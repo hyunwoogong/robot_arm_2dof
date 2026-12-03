@@ -1,145 +1,226 @@
 import math
 import time
 
+import numpy as np
 import rclpy
 from geometry_msgs.msg import Pose
+from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo
 from twolink_msgs.msg import CMD, XYpos
 
+# 로봇 기구 상수 (도면 기준 L1=143mm, L2=115mm)
+L1 = 0.143
+L2 = 0.115
+Q2_STRAIGHT = -0.03125476
+AXIS_SIGN = np.array([-1.0, -1.0])
+
 
 class CenterAlign(Node):
+
     def __init__(self):
         super().__init__('center_align')
 
-        self.period = 0.005  # 제어 주기 5 ms
-        self.timeout = 0.5
+        # --------------------------------------------------
+        # 1. 기본 동작 및 목표 거리 파라미터
+        # --------------------------------------------------
+        self.enabled = self._decl('enabled', True)
+        self.period = self._decl('control_period', 0.02)
+        self.timeout = self._decl('sensor_timeout', 0.50)
+        self.target_distance = self._decl('target_distance', 0.35)
+        self.angle_mode = self._decl('command_angle_mode', 'continuous')
+        camera_topic = self._decl('camera_info_topic', '/camera/camera_info')
 
-        self.enabled = self.declare_parameter('enabled', True).value
-        self.direction = self.declare_parameter('direction', -1).value
-        self.kp = self.declare_parameter('kp', 2.0).value
-        self.max_velocity = self.declare_parameter('max_velocity', 0.4).value
-        self.max_acceleration = self.declare_parameter(
-            'max_acceleration', 3.0
-        ).value
-        self.max_lead_deg = self.declare_parameter('max_lead_deg', 2.0).value
-        self.deadband_px = self.declare_parameter('deadband_px', 2.0).value
-        self.angle_mode = self.declare_parameter(
-            'command_angle_mode', 'continuous'
-        ).value
-        camera_topic = self.declare_parameter(
-            'camera_info_topic', '/camera/camera_info'
-        ).value
+        # --------------------------------------------------
+        # 2. 좌우 중앙 정렬 (회전) 파라미터
+        # --------------------------------------------------
+        self.kp_q1 = self._decl('kp_q1', 1.25)
+        self.kp_q2 = self._decl('kp_q2', 0.95)
+        self.deadband_px = self._decl('deadband_px', 4.0)
+        self.center_soft_px = self._decl('center_soft_px', 28.0)
 
-        if self.direction not in (-1, 1):
-            raise ValueError('direction must be -1 or 1')
-        if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
-            raise ValueError(
-                'command_angle_mode must be continuous, unsigned or signed'
-            )
+        # --------------------------------------------------
+        # 3. 앞뒤 거리 유지 (깊이) 및 시선 보상 파라미터
+        # --------------------------------------------------
+        self.distance_kp = self._decl('distance_kp', 1.10)
+        self.dist_deadband_m = self._decl('dist_deadband_m', 0.012)
+        self.dist_soft_m = self._decl('dist_soft_m', 0.045)
+        self.max_dist_vel = self._decl('max_dist_vel', 0.50)
+        self.comp_gain = self._decl('comp_gain', 1.00)
 
-        for name in (
-            'kp',
-            'max_velocity',
-            'max_acceleration',
-            'max_lead_deg',
-            'deadband_px',
-        ):
-            value = getattr(self, name)
-            if not math.isfinite(value) or value <= 0:
-                raise ValueError(f'{name} must be finite and positive')
+        # --------------------------------------------------
+        # 4. 속도·가속도 제한 및 오버슈트 방지 파라미터
+        # --------------------------------------------------
+        self.max_vel_q1 = self._decl('max_velocity_q1', 1.30)
+        self.max_vel_q2 = self._decl('max_velocity_q2', 1.00)
+        self.max_accel_q1 = self._decl('max_accel_q1', 3.5)
+        self.max_accel_q2 = self._decl('max_accel_q2', 2.8)
+        self.brake_accel_scale = self._decl('brake_accel_scale', 1.8)
+        self.max_lead = self._decl('max_lead', 0.10)
+        self.lead_decay_brake = self._decl('lead_decay_brake', 0.80)
+        self.lead_decay_reverse = self._decl('lead_decay_reverse', 0.50)
 
-        # 파라미터는 도 단위로 받고 내부 제어에는 라디안을 사용
-        self.max_lead = math.radians(self.max_lead_deg)
+        # --------------------------------------------------
+        # 5. 센서 필터 및 일직선 특이점 회피 파라미터
+        # --------------------------------------------------
+        self.alpha_xy = self._decl('alpha_xy', 0.35)
+        self.alpha_z = self._decl('alpha_z', 0.25)
+        self.min_bend_deg = self._decl('min_bend_deg', 6.0)
+        self.sin_floor = self._decl('sin_floor', 0.40)
+        self.default_elbow_sign = self._decl('default_elbow_sign', 1.0)
 
+        self._sync_vectors()
+        self.add_on_set_parameters_callback(self._on_param_change)
+
+        # 내부 상태 변수
         self.camera = None
         self.marker = None
         self.marker_time = None
         self.state_time = None
-
-        self.q1_start = None       # 아래축 시작 각도
-        self.last_raw_q2 = None    # 직전에 받은 윗축 센서값
-        self.q2 = None             # 회전 경계를 이어 붙인 윗축 현재 각도
-        self.q2_target = None      # 윗축 목표각
-        self.velocity = 0.0
-        self.centered = False
+        self.q = None
+        self.last_raw = None
+        self.elbow_sign = self.default_elbow_sign
         self.last_tick = time.monotonic()
+        self.reset_tracking()
 
-        marker_qos = QoSProfile(
-            depth=1,
-            reliability=ReliabilityPolicy.BEST_EFFORT,
-        )
+        # ROS 2 통신 설정
+        marker_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.create_subscription(Pose, '/aruco/poses', self.marker_cb, marker_qos)
-        self.create_subscription(
-            CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data
-        )
-        self.create_subscription(
-            XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data
-        )
+        self.create_subscription(CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data)
+        self.create_subscription(XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data)
         self.publisher = self.create_publisher(CMD, '/des_value', 10)
         self.create_timer(self.period, self.control)
 
         self.get_logger().info(
-            f'center_align started | enabled={self.enabled} | '
-            f'command_angle_mode={self.angle_mode} | '
-            f'max_lead={self.max_lead_deg:.2f} deg'
+            f'center_align started | target={self.target_distance:.2f}m | '
+            f'kp=({self.kp_q1:.2f}, {self.kp_q2:.2f}) | dist_kp={self.distance_kp:.2f}'
         )
 
+    def _decl(self, name, value):
+        return self.declare_parameter(name, value).value
+
+    def _sync_vectors(self):
+        self.max_vel = np.array([self.max_vel_q1, self.max_vel_q2], dtype=float)
+        self.max_accel = np.array([self.max_accel_q1, self.max_accel_q2], dtype=float)
+        self.min_bend_rad = math.radians(self.min_bend_deg)
+
+    def _on_param_change(self, params):
+        """실행 중 ros2 param set으로 파라미터 변경 시 즉시 반영."""
+        mapping = {
+            'enabled': ('enabled', 'bool'),
+            'sensor_timeout': ('timeout', 'pos'),
+            'target_distance': ('target_distance', 'pos'),
+            'kp_q1': ('kp_q1', 'nonneg'),
+            'kp_q2': ('kp_q2', 'nonneg'),
+            'deadband_px': ('deadband_px', 'nonneg'),
+            'center_soft_px': ('center_soft_px', 'pos'),
+            'distance_kp': ('distance_kp', 'nonneg'),
+            'dist_deadband_m': ('dist_deadband_m', 'nonneg'),
+            'dist_soft_m': ('dist_soft_m', 'pos'),
+            'max_dist_vel': ('max_dist_vel', 'pos'),
+            'comp_gain': ('comp_gain', 'nonneg'),
+            'max_velocity_q1': ('max_vel_q1', 'pos'),
+            'max_velocity_q2': ('max_vel_q2', 'pos'),
+            'max_accel_q1': ('max_accel_q1', 'pos'),
+            'max_accel_q2': ('max_accel_q2', 'pos'),
+            'brake_accel_scale': ('brake_accel_scale', 'pos'),
+            'max_lead': ('max_lead', 'pos'),
+            'lead_decay_brake': ('lead_decay_brake', 'unit'),
+            'lead_decay_reverse': ('lead_decay_reverse', 'unit'),
+            'alpha_xy': ('alpha_xy', 'unit'),
+            'alpha_z': ('alpha_z', 'unit'),
+            'min_bend_deg': ('min_bend_deg', 'nonneg'),
+            'sin_floor': ('sin_floor', 'unit'),
+            'default_elbow_sign': ('default_elbow_sign', 'sign'),
+        }
+
+        updates = {}
+        for p in params:
+            if p.name not in mapping:
+                continue
+            attr, rule = mapping[p.name]
+            val = p.value
+            if rule == 'pos' and (not math.isfinite(val) or val <= 0.0):
+                return SetParametersResult(successful=False, reason=f'{p.name} > 0 required')
+            if rule == 'nonneg' and (not math.isfinite(val) or val < 0.0):
+                return SetParametersResult(successful=False, reason=f'{p.name} >= 0 required')
+            if rule == 'unit' and (not math.isfinite(val) or not (0.0 < val <= 1.0)):
+                return SetParametersResult(successful=False, reason=f'{p.name} in (0, 1] required')
+            if rule == 'sign' and val not in (-1.0, 1.0):
+                return SetParametersResult(successful=False, reason=f'{p.name} must be -1.0 or 1.0')
+            updates[attr] = val
+
+        for attr, val in updates.items():
+            setattr(self, attr, val)
+
+        if self.center_soft_px <= self.deadband_px:
+            self.center_soft_px = self.deadband_px + 1.0
+        if self.dist_soft_m <= self.dist_deadband_m:
+            self.dist_soft_m = self.dist_deadband_m + 0.005
+
+        self._sync_vectors()
+        if 'default_elbow_sign' in updates:
+            self.elbow_sign = self.default_elbow_sign
+
+        self.get_logger().info(f'Updated params: {list(updates.keys())}')
+        return SetParametersResult(successful=True)
+
     def reset_tracking(self):
-        self.q2_target = None
-        self.velocity = 0.0
+        self.target = None
+        self.velocity = np.zeros(2)
         self.centered = False
+        self.at_distance = False
+
+    def normalized_bend(self):
+        return ((AXIS_SIGN[1] * (self.q[1] - Q2_STRAIGHT)) + math.pi) % math.tau - math.pi
 
     def camera_cb(self, msg):
         fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
-        if (
-            msg.width <= 0
-            or fx <= 0.0
-            or not all(math.isfinite(v) for v in (fx, cx, tx))
-        ):
+        if msg.width <= 0 or fx <= 0 or not all(math.isfinite(v) for v in (fx, cx, tx)):
             self.camera = None
             return
-
-        center_x = (msg.width - 1) / 2.0
-        self.camera = (fx, cx, tx, center_x)
+        self.camera = (fx, cx, tx, (msg.width - 1) / 2.0)
 
     def marker_cb(self, msg):
-        x, z = msg.position.x, msg.position.z
-        if not (math.isfinite(x) and math.isfinite(z) and z > 0.0):
-            self.marker = None
-            self.reset_tracking()
+        raw = (msg.position.x, msg.position.y, msg.position.z)
+        if not all(math.isfinite(v) for v in raw) or raw[2] <= 0.0:
             return
 
         now = time.monotonic()
         if self.marker_time is None or now - self.marker_time >= self.timeout:
-            self.reset_tracking()
-
-        self.marker = (x, z)
+            self.marker = raw
+        else:
+            ox, oy, oz = self.marker
+            self.marker = (
+                self.alpha_xy * raw[0] + (1.0 - self.alpha_xy) * ox,
+                self.alpha_xy * raw[1] + (1.0 - self.alpha_xy) * oy,
+                self.alpha_z * raw[2] + (1.0 - self.alpha_z) * oz,
+            )
         self.marker_time = now
 
     def robot_cb(self, msg):
-        q1, raw_q2 = msg.qpos1, msg.qpos2
-        if not (math.isfinite(q1) and math.isfinite(raw_q2)):
+        raw = np.array([msg.qpos1, msg.qpos2], dtype=float)
+        if not np.isfinite(raw).all():
             return
 
         now = time.monotonic()
-        if self.last_raw_q2 is None:
-            self.q1_start = q1
-            self.q2 = raw_q2
+        if self.last_raw is None:
+            self.q = raw.copy()
+            bend0 = self.normalized_bend()
+            if abs(bend0) > math.radians(10.0):
+                self.elbow_sign = 1.0 if bend0 >= 0.0 else -1.0
             self.get_logger().info(
-                f'시작 각도 | 아래축={math.degrees(q1):.2f}도 | '
-                f'윗축={math.degrees(raw_q2):.2f}도'
+                f'초기 각도 | q1={math.degrees(raw[0]):.1f}deg | '
+                f'q2={math.degrees(raw[1]):.1f}deg | bend={math.degrees(bend0):+.1f}deg'
             )
         else:
-            # 359도에서 1도로 넘어가면 +2도로 처리
-            delta = math.remainder(raw_q2 - self.last_raw_q2, math.tau)
-            self.q2 += delta
+            self.q += (raw - self.last_raw + math.pi) % math.tau - math.pi
 
         if self.state_time is None or now - self.state_time >= self.timeout:
             self.reset_tracking()
 
-        self.last_raw_q2 = raw_q2
+        self.last_raw = raw
         self.state_time = now
 
     def command_angle(self, angle):
@@ -149,118 +230,184 @@ class CenterAlign(Node):
             return (angle + math.pi) % math.tau - math.pi
         return angle
 
-    def tracking_error(self):
-        x, z = self.marker
+    @staticmethod
+    def smoothstep(val, edge0, edge1):
+        v = abs(val)
+        if v <= edge0:
+            return 0.0
+        if v >= edge1:
+            return 1.0
+        t = (v - edge0) / (edge1 - edge0)
+        return t * t * (3.0 - 2.0 * t)
 
-        # 중앙에 도착한 뒤에는 재출발 기준을 넓혀 떨림을 줄임
-        threshold_scale = 1.5 if self.centered else 1.0
+    def tracking_error(self):
+        """연속 S-커브 데드밴드: 경계에서 0부터 출발해 덜덜거림 제거."""
+        x, _, z = self.marker
 
         if self.camera is None:
-            error = math.atan2(x, z)
-            centered = abs(error) <= math.radians(0.4 * threshold_scale)
-            return error, centered, 'pose', f'{math.degrees(error):+.2f} deg'
+            angle = math.atan2(x, z)
+            enter = math.radians(0.5)
+            soft = math.radians(3.5)
+            centered = abs(angle) <= enter
+            if centered:
+                return 0.0, True, f'{math.degrees(angle):+.2f} deg'
+            eff = math.copysign(abs(angle) - enter, angle) * self.smoothstep(angle, enter, soft)
+            return eff, False, f'{math.degrees(angle):+.2f} deg'
 
         fx, cx, tx, center_x = self.camera
         image_x = cx + (fx * x + tx) / z
-        pixel_error = image_x - center_x
-        if not math.isfinite(pixel_error):
-            return None, False, 'pixel', 'invalid'
+        px_err = image_x - center_x
 
-        error = math.atan2(image_x - cx, fx) - math.atan2(center_x - cx, fx)
-        centered = abs(pixel_error) <= self.deadband_px * threshold_scale
-        return error, centered, 'pixel', f'{pixel_error:+.1f} px'
+        enter = self.deadband_px
+        centered = abs(px_err) <= enter
+        if centered:
+            return 0.0, True, f'{px_err:+.1f} px'
+
+        eff_px = math.copysign(abs(px_err) - enter, px_err)
+        gain = self.smoothstep(px_err, enter, self.center_soft_px)
+        target_x = center_x + eff_px * gain
+        eff_angle = math.atan2(target_x - cx, fx) - math.atan2(center_x - cx, fx)
+        return eff_angle, False, f'{px_err:+.1f} px'
+
+    def compute_velocity(self, angle_error, distance_error):
+        """좌우 정렬 속도 + 앞뒤 거리 속도(시선 보상 및 특이점 탈출 포함) 계산."""
+        # 1) 좌우 정렬 속도
+        vel_ang = np.zeros(2) if self.centered else (
+            np.array([self.kp_q1 * angle_error, self.kp_q2 * angle_error]) * AXIS_SIGN
+        )
+
+        # 2) 앞뒤 거리 유지 속도
+        bend = self.normalized_bend()
+        if abs(bend) > math.radians(10.0):
+            self.elbow_sign = 1.0 if bend >= 0.0 else -1.0
+
+        dist_abs = abs(distance_error)
+        if self.at_distance or dist_abs <= self.dist_deadband_m or self.distance_kp <= 0.0:
+            vel_dist = np.zeros(2)
+        else:
+            dist_eff = math.copysign(dist_abs - self.dist_deadband_m, distance_error)
+
+            if dist_eff > 0.0 and abs(bend) <= self.min_bend_rad:
+                # 이미 최대 신전 상태 -> 특이점(0도) 잠김 방지
+                vel_dist = np.zeros(2)
+            else:
+                d_gain = self.smoothstep(dist_abs, self.dist_deadband_m, self.dist_soft_m)
+                fold_dir = (
+                    math.copysign(1.0, bend)
+                    if abs(bend) > math.radians(10.0)
+                    else self.elbow_sign
+                )
+                eff_sin = max(abs(math.sin(bend)), self.sin_floor)
+                raw_t1 = (self.distance_kp * dist_eff * d_gain / (L1 * eff_sin)) * fold_dir
+
+                # 팔을 펼 때 min_bend 근처에서 부드럽게 감속
+                if dist_eff > 0.0:
+                    raw_t1 *= min(1.0, (abs(bend) - self.min_bend_rad) / math.radians(10.0))
+
+                t1 = float(np.clip(raw_t1, -self.max_dist_vel, self.max_dist_vel))
+
+                # 하단 축 전후 이동 시 카메라 시선 유지용 상단 축 반대 보상
+                z = max(self.marker[2], 0.10)
+                comp_ratio = (L1 * math.cos(bend) + L2 + z) / (L2 + z)
+                t2 = -self.comp_gain * comp_ratio * t1
+
+                # 시선 보상 비율(t1:t2)이 깨지지 않도록 상단 축 기준 비례 제한
+                t2_limit = 0.70 * self.max_vel[1]
+                if abs(t2) > t2_limit:
+                    scale = t2_limit / abs(t2)
+                    t1 *= scale
+                    t2 *= scale
+
+                vel_dist = np.array([t1, t2]) * AXIS_SIGN
+
+        return vel_ang + vel_dist
+
+    def step_motion(self, desired_vel, dt, brake=False):
+        """축별 독립 속도·가속도 제한 + 선행 오차(Lead) 오버슈트 방지 적분."""
+        if self.target is None:
+            self.target = self.q.copy()
+
+        if brake:
+            lead = self.target - self.q
+            if not np.any(self.velocity) and float(np.max(np.abs(lead))) <= 0.015:
+                return
+            max_ch = self.max_accel * dt * self.brake_accel_scale
+            self.velocity += np.clip(-self.velocity, -max_ch, max_ch)
+            self.velocity[np.abs(self.velocity) < 1e-4] = 0.0
+            lead = lead * self.lead_decay_brake + self.velocity * dt
+            self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
+            return
+
+        desired_vel = np.clip(desired_vel, -self.max_vel, self.max_vel)
+        max_ch = self.max_accel * dt
+        self.velocity += np.clip(desired_vel - self.velocity, -max_ch, max_ch)
+
+        for i in range(2):
+            lead_i = self.target[i] - self.q[i]
+            if lead_i * desired_vel[i] < 0.0:
+                lead_i *= self.lead_decay_reverse
+            elif abs(desired_vel[i]) < 1e-4 and abs(lead_i) > 0.015:
+                lead_i *= self.lead_decay_brake
+            lead_i += self.velocity[i] * dt
+            self.target[i] = self.q[i] + float(np.clip(lead_i, -self.max_lead, self.max_lead))
 
     def control(self):
         now = time.monotonic()
-        dt = min(now - self.last_tick, 2.0 * self.period)
+        dt = max(1e-3, min(now - self.last_tick, 2.0 * self.period))
         self.last_tick = now
 
         if self.state_time is None or now - self.state_time >= self.timeout:
             self.reset_tracking()
-            self.get_logger().warn(
-                'Waiting for fresh /robot_state',
-                throttle_duration_sec=1.0,
-            )
+            self.get_logger().warn('Waiting for fresh /robot_state', throttle_duration_sec=1.0)
             return
 
-        target = self.q2
-        error_text = 'n/a'
-
+        detail = ''
         if self.marker is None or now - self.marker_time >= self.timeout:
-            self.reset_tracking()
+            self.centered = False
+            self.at_distance = False
+            self.step_motion(np.zeros(2), dt, brake=True)
             status = 'marker_lost'
         else:
-            error, centered, source, error_text = self.tracking_error()
+            angle, self.centered, err_txt = self.tracking_error()
+            dist = math.hypot(*self.marker)
+            dist_err = dist - self.target_distance
+            self.at_distance = abs(dist_err) <= self.dist_deadband_m
 
-            if error is None:
-                self.reset_tracking()
-                status = 'invalid_projection'
+            bend_deg = math.degrees(self.normalized_bend())
+            detail = f' | err={err_txt} | dist={dist:.3f}m | bend={bend_deg:+.1f}deg'
 
-            elif centered:
-                # 중앙에 처음 도착한 순간의 윗축 각도를 유지
-                if not self.centered:
-                    self.q2_target = self.q2
-                self.centered = True
-                self.velocity = 0.0
-                target = self.q2_target
-                status = f'centered_{source}'
-
+            if self.centered and self.at_distance:
+                self.step_motion(np.zeros(2), dt, brake=True)
+                status = 'aligned'
             else:
-                self.centered = False
-                if self.q2_target is None:
-                    self.q2_target = self.q2
+                vel = self.compute_velocity(angle, dist_err)
+                self.step_motion(vel, dt, brake=False)
+                status = 'tracking'
 
-                desired_velocity = self.direction * self.kp * error
-                desired_velocity = max(
-                    -self.max_velocity,
-                    min(desired_velocity, self.max_velocity),
-                )
-
-                # 가속도 제한을 적용해 이번 주기의 속도를 계산
-                max_change = self.max_acceleration * dt
-                change = desired_velocity - self.velocity
-                self.velocity += max(-max_change, min(change, max_change))
-
-                # 목표각이 측정된 윗축 각도에서 ±max_lead 이내에 머물도록 제한
-                next_target = self.q2_target + self.velocity * dt
-                self.q2_target = max(
-                    self.q2 - self.max_lead,
-                    min(next_target, self.q2 + self.max_lead),
-                )
-                target = self.q2_target
-                status = f'tracking_{source}'
-
-        q2_des = self.command_angle(target)
+        q1_des = self.command_angle(self.target[0])
+        q2_des = self.command_angle(self.target[1])
 
         if self.enabled:
             msg = CMD()
-            msg.q1des = float(self.q1_start)
+            msg.q1des = float(q1_des)
             msg.q2des = float(q2_des)
             self.publisher.publish(msg)
 
-        # 회전 경계에서도 차이가 올바르게 표시되도록 연속각으로 계산
-        lead_deg = math.degrees(target - self.q2)
         self.get_logger().info(
-            f'{status} | error={error_text} | '
-            f'q2={math.degrees(self.q2):.2f} deg | '
-            f'q2des={math.degrees(q2_des):.2f} deg | '
-            f'velocity={self.velocity:+.3f} rad/s | '
-            f'lead={lead_deg:+.2f} deg',
-            throttle_duration_sec=0.05,
+            f'{status}{detail} | q1={q1_des:.3f} q2={q2_des:.3f}',
+            throttle_duration_sec=0.2,
         )
 
 
 def main(args=None):
     rclpy.init(args=args)
-    node = None
+    node = CenterAlign()
     try:
-        node = CenterAlign()
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
     finally:
-        if node is not None:
-            node.destroy_node()
+        node.destroy_node()
         rclpy.try_shutdown()
 
 

@@ -37,28 +37,16 @@ class CenterAlign(Node):
         ).value
 
         # ==========================================
-        # [하단 축(q1) 속도 개선] 축별 게인·속도·가속도 분리
+        # 좌우 제어 파라미터 (기존 그대로 유지)
         # ==========================================
-        # 하단 축(q1) 회전 게인: 기존 0.88 (2.2 * 0.4) -> 1.70 (약 2배 상향)
         self.kp_q1 = self.declare_parameter(
             'kp_q1', 1.70
         ).value
 
-        # 상단 축(q2) 회전 게인: 기존 1.32 (2.2 * 0.6) 그대로 유지
         self.kp_q2 = self.declare_parameter(
             'kp_q2', 1.32
         ).value
 
-        # 거리 제어 응답 및 하단 축 상한 상향 (2.5 -> 4.2, 0.35 -> 0.65)
-        self.distance_kp = self.declare_parameter(
-            'distance_kp', 4.2
-        ).value
-
-        self.max_dist_vel = self.declare_parameter(
-            'max_dist_vel', 0.65
-        ).value
-
-        # 축별 최대 속도 (하단 축 상향, 상단 축 기존 유지)
         self.max_velocity_q1 = self.declare_parameter(
             'max_velocity_q1', 1.30
         ).value
@@ -67,7 +55,6 @@ class CenterAlign(Node):
             'max_velocity_q2', 0.95
         ).value
 
-        # 축별 최대 가속도 (하단 축 상향, 상단 축 기존 유지)
         self.max_accel_q1 = self.declare_parameter(
             'max_accel_q1', 3.5
         ).value
@@ -88,16 +75,39 @@ class CenterAlign(Node):
             'alpha_xy', 0.30
         ).value
 
-        self.alpha_z = self.declare_parameter(
-            'alpha_z', 0.15
-        ).value
-
         self.center_exit_scale = self.declare_parameter(
             'center_exit_scale', 1.3
         ).value
 
         self.center_soft_scale = self.declare_parameter(
             'center_soft_scale', 4.0
+        ).value
+
+        # ==========================================
+        # [수정] 앞뒤 거리 제어 및 완전 펴짐 탈출 파라미터
+        # ==========================================
+        # 선형 접근 게인 (m/s per m) -> L1 * eff_sin 으로 나누어 관절 속도 변환
+        self.distance_kp = self.declare_parameter(
+            'distance_kp', 2.2
+        ).value
+
+        self.max_dist_vel = self.declare_parameter(
+            'max_dist_vel', 0.75
+        ).value
+
+        # z 깊이 필터 지연 단축 (0.15 -> 0.35)
+        self.alpha_z = self.declare_parameter(
+            'alpha_z', 0.35
+        ).value
+
+        # 완전 일직선(0도) 잠김 방지용 최소 굽힘 여유각(deg)
+        self.min_bend_deg = self.declare_parameter(
+            'min_bend_deg', 6.0
+        ).value
+
+        # 완전 일직선에서 시작했을 때 접힐 기본 방향 (+1.0 또는 -1.0)
+        self.default_elbow_sign = self.declare_parameter(
+            'default_elbow_sign', 1.0
         ).value
 
         self.angle_mode = self.declare_parameter(
@@ -134,6 +144,12 @@ class CenterAlign(Node):
             if not math.isfinite(value) or not (0.0 < value <= 1.0):
                 raise ValueError(f'{name} must be in (0, 1]')
 
+        if not math.isfinite(self.min_bend_deg) or not (0.0 <= self.min_bend_deg < 45.0):
+            raise ValueError('min_bend_deg must be in [0, 45)')
+
+        if self.default_elbow_sign not in (-1.0, 1.0):
+            raise ValueError('default_elbow_sign must be -1.0 or 1.0')
+
         if (
             not math.isfinite(self.center_exit_scale)
             or not math.isfinite(self.center_soft_scale)
@@ -157,6 +173,7 @@ class CenterAlign(Node):
 
         self.q = None
         self.last_raw = None
+        self.elbow_sign = self.default_elbow_sign
         self.last_tick = time.monotonic()
 
         self.reset_tracking()
@@ -199,9 +216,9 @@ class CenterAlign(Node):
         )
 
         self.get_logger().info(
-            f'center_align [Direct Control - Q1 Boost] started | '
+            f'center_align [Q1 Boost + Responsive Depth] started | '
             f'kp=({self.kp_q1:.2f}, {self.kp_q2:.2f}) | '
-            f'max_vel=({self.max_velocity_q1:.2f}, {self.max_velocity_q2:.2f}) | '
+            f'dist_kp={self.distance_kp:.2f} | alpha_z={self.alpha_z:.2f} | '
             f'enabled={self.enabled}'
         )
 
@@ -210,6 +227,11 @@ class CenterAlign(Node):
         self.velocity = np.zeros(2)
         self.centered = False
         self.at_distance = False
+
+    def normalized_bend(self):
+        return (
+            (AXIS_SIGN[1] * (self.q[1] - Q2_STRAIGHT)) + math.pi
+        ) % math.tau - math.pi
 
     def camera_cb(self, msg):
         fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
@@ -264,10 +286,14 @@ class CenterAlign(Node):
 
         if self.last_raw is None:
             self.q = raw.copy()
+            bend0 = self.normalized_bend()
+            if abs(bend0) > math.radians(3.0):
+                self.elbow_sign = 1.0 if bend0 >= 0.0 else -1.0
             self.get_logger().info(
                 f'시작 각도 | '
                 f'아래축={math.degrees(raw[0]):.2f}도 | '
-                f'윗축={math.degrees(raw[1]):.2f}도'
+                f'윗축={math.degrees(raw[1]):.2f}도 | '
+                f'굽힘={math.degrees(bend0):+.1f}도'
             )
         else:
             delta = (raw - self.last_raw + math.pi) % math.tau - math.pi
@@ -360,52 +386,86 @@ class CenterAlign(Node):
         if self.target is None:
             self.target = self.q.copy()
 
-        # 1) 좌우 회전 제어 (축별 독립 게인 적용)
+        # 1) 좌우 회전 제어 (기존과 100% 동일하게 먼저 확정)
         if self.centered:
-            theta1_ang = 0.0
-            theta2_ang = 0.0
+            vel_ang = np.zeros(2)
         else:
-            theta1_ang = self.kp_q1 * angle_error
-            theta2_ang = self.kp_q2 * angle_error
+            vel_ang = np.array([
+                self.kp_q1 * angle_error,
+                self.kp_q2 * angle_error,
+            ]) * AXIS_SIGN
 
-        # 2) 거리 제어 (30도 이상 굽힘에서 100% 속도 발휘, 특이점 근처만 부드럽게 감쇠)
-        if self.at_distance:
-            theta1_dist = 0.0
-            theta2_dist = 0.0
-        else:
-            dist_eff = math.copysign(
-                max(0.0, abs(distance_error) - 0.012),
-                distance_error,
+            ang_scale = max(
+                1.0,
+                float(np.max(np.abs(vel_ang) / self.max_vel_vec)),
             )
-            bend = AXIS_SIGN[1] * (self.q[1] - Q2_STRAIGHT)
-            bend_gain = float(np.clip(math.sin(bend) / 0.5, -1.0, 1.0))
+            vel_ang /= ang_scale
 
-            theta1_dist = float(np.clip(
-                self.distance_kp * dist_eff * bend_gain,
-                -self.max_dist_vel,
-                self.max_dist_vel,
-            ))
+        # 2) 앞뒤 거리 제어 (물리 스케일 정상화 + 완전 펴짐 특이점 탈출)
+        bend = self.normalized_bend()
+        if abs(bend) > math.radians(6.0):
+            self.elbow_sign = 1.0 if bend >= 0.0 else -1.0
 
-            # 아래축이 거리를 조절할 때 카메라 시선이 틀어지지 않도록 윗축 반대 보상
-            z = max(self.marker[2], 0.10)
-            comp_ratio = (L1 * math.cos(bend) + L2 + z) / (L2 + z)
-            theta2_dist = -comp_ratio * theta1_dist
+        dist_enter = 0.010
+        dist_abs = abs(distance_error)
 
-        # 기구학 회전 속도를 센서 축 부호(AXIS_SIGN)로 변환
-        theta_dot = np.array([
-            theta1_ang + theta1_dist,
-            theta2_ang + theta2_dist,
-        ])
-        desired_velocity = theta_dot * AXIS_SIGN
+        if self.at_distance or dist_abs <= dist_enter:
+            vel_dist = np.zeros(2)
+        else:
+            dist_eff = math.copysign(dist_abs - dist_enter, distance_error)
+            min_bend = math.radians(self.min_bend_deg)
 
-        # 축별 최대 속도 제한
-        speed_scale = max(
-            1.0,
-            float(np.max(np.abs(desired_velocity) / self.max_vel_vec)),
-        )
-        desired_velocity /= speed_scale
+            if dist_eff > 0.0 and abs(bend) <= min_bend:
+                # 이미 최대 신전(6도 이하) 상태 -> 더 뻗지 않고 특이점 진입 방지
+                vel_dist = np.zeros(2)
+            else:
+                fold_dir = (
+                    math.copysign(1.0, bend)
+                    if abs(bend) > math.radians(3.0)
+                    else self.elbow_sign
+                )
 
-        # 축별 가속도 제한
+                # 선형 접근 속도(m/s) -> 관절 각속도(rad/s) 변환
+                # sin 하한(0.35) 보장으로 팔이 0도로 펴져 있어도 즉시 접힘
+                v_linear = self.distance_kp * dist_eff
+                eff_sin = max(abs(math.sin(bend)), 0.35)
+                raw_theta1 = (v_linear / (L1 * eff_sin)) * fold_dir
+
+                # 펼 때 min_bend(6도) 근처에서 부드럽게 감속
+                if dist_eff > 0.0:
+                    margin = abs(bend) - min_bend
+                    ramp = min(1.0, margin / math.radians(10.0))
+                    raw_theta1 *= ramp
+
+                theta1_dist = float(np.clip(
+                    raw_theta1,
+                    -self.max_dist_vel,
+                    self.max_dist_vel,
+                ))
+
+                # 아래축 이동 시 카메라 시선이 틀어지지 않도록 윗축 반대 보상
+                z = max(self.marker[2], 0.10)
+                comp_ratio = (L1 * math.cos(bend) + L2 + z) / (L2 + z)
+                theta2_dist = -comp_ratio * theta1_dist
+
+                vel_dist = np.array([theta1_dist, theta2_dist]) * AXIS_SIGN
+
+        # 3) 좌우 속도 보호 + 앞뒤 시선 보상 비율 유지 합성
+        if np.any(vel_dist):
+            dist_scale = 1.0
+            for i in range(2):
+                d = vel_dist[i]
+                if d > 1e-9:
+                    headroom = max(0.0, self.max_vel_vec[i] - vel_ang[i])
+                    dist_scale = min(dist_scale, headroom / d)
+                elif d < -1e-9:
+                    headroom = max(0.0, self.max_vel_vec[i] + vel_ang[i])
+                    dist_scale = min(dist_scale, headroom / (-d))
+            desired_velocity = vel_ang + dist_scale * vel_dist
+        else:
+            desired_velocity = vel_ang
+
+        # 축별 가속도 제한 (기존 그대로 유지)
         change = desired_velocity - self.velocity
         max_change = self.max_accel_vec * dt
         if np.all(max_change > 0.0):
@@ -415,7 +475,7 @@ class CenterAlign(Node):
             )
             self.velocity += change / accel_scale
 
-        # 선행 오차 제한
+        # 선행 오차 제한 (기존 그대로 유지)
         lead = self.target + self.velocity * dt - self.q
         self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
 
@@ -444,12 +504,15 @@ class CenterAlign(Node):
             distance = math.hypot(*self.marker)
             distance_error = distance - self.target_distance
 
-            band = 0.020 if self.at_distance else 0.012
+            # 앞뒤 민감도 개선 (±1.0cm 진입 정지 / ±1.5cm 이탈 재개)
+            band = 0.015 if self.at_distance else 0.010
             self.at_distance = abs(distance_error) <= band
 
+            bend_deg = math.degrees(self.normalized_bend())
             detail = (
                 f' | error={error_text}'
-                f' | distance={distance:.3f} m'
+                f' | dist={distance:.3f}m'
+                f' | bend={bend_deg:+.1f}deg'
             )
 
             if angle is None:

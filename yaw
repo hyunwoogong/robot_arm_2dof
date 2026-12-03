@@ -10,44 +10,57 @@ from sensor_msgs.msg import CameraInfo
 from twolink_msgs.msg import CMD, XYpos
 
 
-def solve_velocity(q2, marker, camera, goal, gains, damping):
-    """좌우 각도와 거리 오차로 두 관절의 요구 속도를 계산한다."""
+L1 = 0.143
+L2 = 0.115
+Q2_STRAIGHT = -0.03125476
+TIMEOUT = 0.5
+
+
+def solve_velocity(q2, marker, camera, goal, gains, damping,
+                   was_centered, was_at_distance):
+    """좌우 각도와 거리 오차를 두 관절의 요구 속도로 변환한다."""
     x, y, z = marker
     distance = math.hypot(x, y, z)
+    dist_error = distance - goal
 
     if camera is None:
         shift = 0.0
         angle = math.atan2(x, z)
-        centered = abs(angle) <= math.radians(0.4)
+        band = math.radians(0.8 if was_centered else 0.4)
+        centered = abs(angle) <= band
     else:
         fx, cx, tx, center = camera
         shift = tx / fx
         pixel_error = fx * (x + shift) / z + cx - center
         angle = math.atan2(x + shift, z) - math.atan2(center - cx, fx)
-        centered = abs(pixel_error) <= 3.0
+        centered = abs(pixel_error) <= (6.0 if was_centered else 3.0)
 
-    # 첨부 코드의 링크 길이, 윗축 기준각, 두 센서의 회전 부호를 반영
-    q2_straight = -0.03125476
-    bend = -(q2 - q2_straight)
-    right = np.array([0.143 * math.cos(bend) + 0.115, 0.115])
-    forward = np.array([0.143 * math.sin(bend), 0.0])
+    at_distance = abs(dist_error) <= (0.010 if was_at_distance else 0.005)
+
+    if centered and at_distance:
+        return np.zeros(2), angle, distance, centered, at_distance
+
+    # 기존 로봇의 두 센서 축 부호(-1, -1)를 반영한 자코비안
+    bend = -(q2 - Q2_STRAIGHT)
+    right = np.array([L1 * math.cos(bend) + L2, L2])
+    forward = np.array([L1 * math.sin(bend), 0.0])
 
     u = x + shift
-    j_angle = (z * (right + z) + u * (x - forward)) / (u*u + z*z)
+    j_angle = (z * (right + z) + u * (x - forward)) / (u * u + z * z)
     j_dist = (x * right + z * forward) / distance
 
-    # 중앙 허용 범위는 3px(CameraInfo가 없으면 0.4도), 거리는 ±5mm
-    dist_error = distance - goal
+    # 거리 행과 거리 오차를 같은 기준으로 정규화
+    J = np.vstack((j_angle, j_dist / goal))
     error = np.array([
         0.0 if centered else angle,
-        0.0 if abs(dist_error) <= 0.005 else dist_error / goal,
+        0.0 if at_distance else dist_error / goal,
     ])
 
-    # 자코비안 기반 미분 역기구학(DLS)
-    J = np.vstack((j_angle, j_dist / goal))
     rates = -gains * error
-    speed = J.T @ np.linalg.solve(J @ J.T + damping**2 * np.eye(2), rates)
-    return speed, angle, distance
+    requested = J.T @ np.linalg.solve(
+        J @ J.T + damping**2 * np.eye(2), rates
+    )
+    return requested, angle, distance, centered, at_distance
 
 
 class CenterAlign(Node):
@@ -57,40 +70,52 @@ class CenterAlign(Node):
         def param(name, default):
             return self.declare_parameter(name, default).value
 
+        self.period = param('control_period', 0.005)
         self.goal = param('target_distance', 0.35)
         self.gains = np.array([param('kp', 2.0), param('distance_kp', 2.0)])
         self.damping = param('damping', 0.08)
+        self.max_lead = param('max_lead', 0.20)
 
-        vmax = param('max_velocity', 0.45)
-        self.vmax = np.array([param('q1_vmax', vmax), param('q2_vmax', vmax)])
-        self.amax = param('max_acceleration', 1.2)
-        self.lead = param('max_lead', 0.20)
-        self.period = param('control_period', 0.02)
+        # 인덱스 0은 아래축, 1은 윗축
+        base_vmax = param('max_velocity', 0.45)
+        base_amax = param('max_acceleration', 1.2)
+        self.vmax = np.array([
+            param('q1_vmax', base_vmax),
+            param('q2_vmax', base_vmax),
+        ])
+        self.amax = np.array([
+            param('q1_amax', base_amax),
+            param('q2_amax', base_amax),
+        ])
 
-        xy = param('alpha_xy', 0.45)
-        self.alpha = np.array([xy, xy, param('alpha_z', 0.30)])
+        alpha_xy = param('alpha_xy', 0.45)
+        self.alpha = np.array([alpha_xy, alpha_xy, param('alpha_z', 0.30)])
         self.mode = param('command_angle_mode', 'continuous')
         self.enabled = param('enabled', True)
         camera_topic = param('camera_info_topic', '/camera/camera_info')
 
         positive = [
-            self.goal, self.damping, self.amax, self.lead, self.period,
-            *self.vmax, *self.gains,
+            self.period, self.goal, self.damping, self.max_lead,
+            *self.gains, *self.vmax, *self.amax,
         ]
         if not all(math.isfinite(v) and v > 0 for v in positive):
-            raise ValueError('속도, 가속도, 게인, 거리, 주기는 양수여야 합니다.')
+            raise ValueError('제어 파라미터는 양의 유한한 값이어야 합니다.')
         if not np.all((self.alpha > 0) & (self.alpha <= 1)):
             raise ValueError('EMA 계수는 0 초과 1 이하여야 합니다.')
         if self.mode not in ('continuous', 'unsigned', 'signed'):
             raise ValueError('Invalid command_angle_mode')
 
-        self.marker = None
         self.camera = None
+        self.marker = None
         self.q = None
         self.target = None
         self.marker_time = self.state_time = -math.inf
         self.tick = time.monotonic()
+
         self.speed = np.zeros(2)
+        self.centered = False
+        self.at_distance = False
+        self.holding = False
 
         qos = qos_profile_sensor_data
         self.create_subscription(Pose, '/aruco/poses', self.on_marker, qos)
@@ -106,17 +131,20 @@ class CenterAlign(Node):
             return
 
         now = time.monotonic()
-        if now - self.marker_time >= 0.5:
+        if now - self.marker_time >= TIMEOUT:
             self.marker = raw
+            self.centered = False
+            self.at_distance = False
         else:
             self.marker += self.alpha * (raw - self.marker)
         self.marker_time = now
 
     def on_camera(self, msg):
         fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
-        self.camera = None
         if msg.width > 0 and fx > 0 and np.isfinite([fx, cx, tx]).all():
             self.camera = (fx, cx, tx, (msg.width - 1) / 2)
+        else:
+            self.camera = None
 
     def on_state(self, msg):
         raw = np.array([msg.qpos1, msg.qpos2], dtype=float)
@@ -127,11 +155,16 @@ class CenterAlign(Node):
         if self.q is None:
             self.q = raw
         else:
+            # 센서값이 ±π 경계를 넘어도 연속 각도로 유지
             self.q += (raw - self.q + math.pi) % math.tau - math.pi
 
-        if now - self.state_time >= 0.5:
+        if now - self.state_time >= TIMEOUT:
             self.target = self.q.copy()
-            self.speed.fill(0)
+            self.speed.fill(0.0)
+            self.centered = False
+            self.at_distance = False
+            self.holding = False
+
         self.state_time = now
 
     def control(self):
@@ -139,30 +172,49 @@ class CenterAlign(Node):
         dt = min(now - self.tick, 2 * self.period)
         self.tick = now
 
-        if now - self.state_time >= 0.5:
-            self.get_logger().warn('waiting_robot_state', throttle_duration_sec=1.0)
+        if now - self.state_time >= TIMEOUT:
+            self.get_logger().warn(
+                'waiting_robot_state', throttle_duration_sec=1.0
+            )
             return
 
-        requested = np.zeros(2)
-        status = 'marker_lost'
-
-        if now - self.marker_time < 0.5:
-            requested, angle, distance = solve_velocity(
-                self.q[1], self.marker, self.camera, self.goal,
-                self.gains, self.damping,
+        if now - self.marker_time >= TIMEOUT:
+            requested = np.zeros(2)
+            self.centered = False
+            self.at_distance = False
+            hold = True
+            status = 'MARKER_LOST'
+        else:
+            requested, angle, distance, self.centered, self.at_distance = (
+                solve_velocity(
+                    self.q[1], self.marker, self.camera,
+                    self.goal, self.gains, self.damping,
+                    self.centered, self.at_distance,
+                )
             )
-            status = f'좌우={math.degrees(angle):+.1f}도 거리={distance*100:.1f}cm'
+            hold = self.centered and self.at_distance
+            state = 'HOLD' if hold else 'TRACK'
+            status = (
+                f'{state} 좌우={math.degrees(angle):+.2f}도 '
+                f'거리={distance * 100:.1f}cm'
+            )
 
-        # 아래축과 윗축에 독립적으로 속도·가속도 제한 적용
-        limited = np.clip(requested, -self.vmax, self.vmax)
-        step = self.amax * dt
-        self.speed += np.clip(limited - self.speed, -step, step)
+        if hold:
+            # HOLD 진입 순간에만 실제 각도를 복사하고 이후 같은 목표를 유지
+            if not self.holding:
+                self.target = self.q.copy()
+            self.speed.fill(0.0)
+        else:
+            limited = np.clip(requested, -self.vmax, self.vmax)
+            max_change = self.amax * dt
+            self.speed += np.clip(limited - self.speed, -max_change, max_change)
+            self.target = np.clip(
+                self.target + self.speed * dt,
+                self.q - self.max_lead,
+                self.q + self.max_lead,
+            )
 
-        self.target = np.clip(
-            self.target + self.speed * dt,
-            self.q - self.lead,
-            self.q + self.lead,
-        )
+        self.holding = hold
 
         cmd = self.target
         if self.mode == 'unsigned':
@@ -176,8 +228,9 @@ class CenterAlign(Node):
             self.pub.publish(msg)
 
         self.get_logger().info(
-            f'{status} | 아래축 요구/제한후={requested[0]:+.2f}/{self.speed[0]:+.2f} '
-            f'윗축={requested[1]:+.2f}/{self.speed[1]:+.2f} rad/s',
+            f'{status} | 요구/제한후(rad/s) '
+            f'아래={requested[0]:+.2f}/{self.speed[0]:+.2f} '
+            f'위={requested[1]:+.2f}/{self.speed[1]:+.2f}',
             throttle_duration_sec=0.3,
         )
 

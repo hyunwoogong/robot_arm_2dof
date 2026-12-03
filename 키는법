@@ -13,28 +13,27 @@ ros2 run marker_follower follower
 # 카메라 화면 키는 명령어
 ros2 run rqt_image_view rqt_image_view
 
-#가제보 실행
-source ~/ros2_ws/install/setup.bash
-ros2 launch twolink_gazebo gazebo.launch.py
-
-#터미널2에서 더미데이터 먼저실행 OR 실제 로봇 시리얼 통신 노드 실행
-source ~/ros2_ws/install/setup.bash
-ros2 launch twolink_gazebo gazebo.launch.py  (실제 로봇)
-
-source ~/ros2_ws/install/setup.bash
-ros2 run twolink_gazebo dummy_data_publisher.py (더미데이터)
-
-ls -l /dev/ttyUSB* /dev/ttyACM* -- 노드 확인용
-
-source ~/ros2_ws/install/setup.bash
-ros2 run twolink_gazebo joint_publisher.py - 실제 관절 상태 시각화 노드 실행
-
-
-
-source ~/ros2_ws/install/setup.bash
-
 ros2 param set /marker_follower enabled true     # 추종 시작 (로봇이 움직임)
 빌드 다시하기
 
 유상아 카메라 킬때 이걸로 켜줘봐
 ros2 run realsense2_camera realsense2_camera_node --ros-args -p align_depth.enable:=true
+
+1번 gazebo 키기
+source ~/ros2_ws/install/setup.bash
+ros2 launch twolink_gazebo gazebo.launch.py
+
+2번 실제로봇 > gazebo 반영
+source ~/ros2_ws/install/setup.bash
+ros2 run twolink_gazebo joint_publisher.py
+
+3번 마커를 반영
+source ~/ros2_ws/install/setup.bash
+ros2 run marker_follower rviz_viz --ros-args -p publish_joint_states:=false
+
+4번 open cv
+source ~/ros2_ws/install/setup.bash
+ros2 run marker_follower cv_dashboard
+
+옵션
+ros2 run marker_follower cv_dashboard --ros-args -p theta2_max_deg:=120.0 -p history_sec:=20.0

@@ -59,7 +59,7 @@ class CenterAlign(Node):
         self.distance_kp = self.declare_parameter('distance_kp', 1.5).value
         self.damping = self.declare_parameter('damping', 0.08).value
 
-        self.max_velocity = self.declare_parameter('max_velocity', 0.90).value
+        self.max_velocity = self.declare_parameter('max_velocity', 0.45).value
         self.max_acceleration = self.declare_parameter('max_acceleration', 1.2).value
         self.max_lead = self.declare_parameter('max_lead', 0.20).value
 
@@ -306,7 +306,7 @@ class CenterAlign(Node):
                 rate_ang,
             )
         else:
-            # 거리 오차에서 1cm 데드밴드 적용
+            # 거리 오차에 1cm 데드밴드 적용
             dist_eff = math.copysign(
                 max(0.0, abs(distance_error) - 0.010),
                 distance_error,
@@ -321,6 +321,12 @@ class CenterAlign(Node):
                 jacobian @ jacobian.T + self.damping**2 * np.eye(2),
                 rates,
             )
+
+        # 아래축의 요구 속도를 속도·가속도 제한 적용 전에 출력
+        self.get_logger().info(
+            f'아래축 제한 전 요구속도={desired_velocity[0]:+.3f} rad/s',
+            throttle_duration_sec=0.2,
+        )
 
         # 최대 속도를 축별로 독립 적용. 인덱스 0은 아래축, 1은 윗축.
         desired_velocity = np.clip(

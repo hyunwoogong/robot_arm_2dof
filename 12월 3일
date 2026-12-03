@@ -3,6 +3,563 @@ import time
 
 import numpy as np
 import rclpy
+from geometry_msgs.msg import Pose, PoseStamped
+from rcl_interfaces.msg import SetParametersResult
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo, Image
+from twolink_msgs.msg import CMD, XYpos
+
+
+L1 = 0.143
+L2 = 0.115
+Q2_STRAIGHT = -0.03125476
+
+AXIS_SIGN = np.array([-1.0, -1.0])
+
+
+def observation_jacobian(q2_sensor, marker, projection_shift):
+    """센서 기준 관절 속도를 마커의 좌우 각속도와 거리 변화율로 변환."""
+
+    x, y, z = marker
+
+    bend = AXIS_SIGN[1] * (q2_sensor - Q2_STRAIGHT)
+
+    right = np.array([
+        L1 * math.cos(bend) + L2,
+        L2
+    ])
+
+    forward = np.array([
+        L1 * math.sin(bend),
+        0.0
+    ])
+
+    dx = -right - z
+    dz = -forward + x
+
+    projected_x = x + projection_shift
+
+    angle_row = (
+        (z * dx - projected_x * dz)
+        / (projected_x**2 + z**2)
+    )
+
+    distance = math.hypot(x, y, z)
+
+    distance_row = -(x * right + z * forward) / distance
+
+    return np.vstack((angle_row, distance_row)) * AXIS_SIGN
+
+
+def smooth_ramp(value, zero_at, full_at):
+    """|value| <= zero_at 이면 0, >= full_at 이면 1, 사이는 smoothstep (연속, 기울기도 연속)."""
+
+    value = abs(value)
+
+    if value <= zero_at:
+        return 0.0
+
+    if value >= full_at:
+        return 1.0
+
+    t = (value - zero_at) / (full_at - zero_at)
+
+    return t * t * (3.0 - 2.0 * t)
+
+
+class CenterAlign(Node):
+
+    def __init__(self):
+        super().__init__('center_align')
+
+        self.timeout = 0.5
+
+        # ==========================================
+        # 제어 파라미터 ([속도 개선] 기존보다 빠르게)
+        # ==========================================
+        self.enabled = self.declare_parameter('enabled', True).value
+        self.period = self.declare_parameter('control_period', 0.02).value
+        self.target_distance = self.declare_parameter('target_distance', 0.35).value
+
+        self.kp = self.declare_parameter('kp', 1.8).value                       # 기존 1.4
+        self.distance_kp = self.declare_parameter('distance_kp', 2.0).value     # 기존 1.5
+        self.damping = self.declare_parameter('damping', 0.08).value
+
+        self.max_velocity = self.declare_parameter('max_velocity', 0.70).value          # 기존 0.45
+        self.max_acceleration = self.declare_parameter('max_acceleration', 2.0).value   # 기존 1.2
+        self.max_lead = self.declare_parameter('max_lead', 0.30).value                  # 기존 0.20
+
+        # [자연 감속] 목표에 다가갈 때 쓰는 감속도 (rad/s^2)
+        self.decel = self.declare_parameter('decel', 1.5).value
+
+        # ==========================================
+        # 필터 파라미터
+        # ==========================================
+        self.alpha_xy = self.declare_parameter('alpha_xy', 0.45).value
+        self.alpha_z = self.declare_parameter('alpha_z', 0.15).value              # ArUco 거리일 때
+        self.alpha_z_depth = self.declare_parameter('alpha_z_depth', 0.35).value  # RealSense 거리일 때
+
+        # ==========================================
+        # [떨림 개선] 중앙 정지 / 재작동 / 완전 속도 범위
+        # ==========================================
+        self.deadband_px = self.declare_parameter('deadband_px', 3.0).value
+        self.center_exit_scale = self.declare_parameter('center_exit_scale', 2.5).value
+        self.center_soft_scale = self.declare_parameter('center_soft_scale', 4.0).value
+
+        # [자연 감속] 거리: 1.0cm 정지 / 1.5cm 재작동
+        #   P제어는 밴드 안쪽 0.5cm를 향하고, 0.5~1.0cm 사이에서 거리 행이 부드럽게 꺼짐
+        self.distance_enter = 0.010
+        self.distance_exit = 0.015
+        self.distance_hold = 0.005
+
+        # ==========================================
+        # [RealSense 거리]
+        # ==========================================
+        self.use_depth_camera = self.declare_parameter('use_depth_camera', True).value
+        depth_topic = self.declare_parameter(
+            'depth_topic', '/camera/camera/aligned_depth_to_color/image_raw'
+        ).value
+
+        self.angle_mode = self.declare_parameter('command_angle_mode', 'continuous').value
+        camera_topic = self.declare_parameter(
+            'camera_info_topic', '/camera/camera/color/camera_info'
+        ).value
+
+        if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
+            raise ValueError('Invalid command_angle_mode')
+
+        for name in (
+            'period', 'target_distance', 'kp', 'distance_kp', 'damping',
+            'max_velocity', 'max_acceleration', 'max_lead', 'decel',
+            'deadband_px',
+        ):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f'{name} must be finite and positive')
+
+        for name in ('alpha_xy', 'alpha_z', 'alpha_z_depth'):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not (0.0 < value <= 1.0):
+                raise ValueError(f'{name} must be in (0, 1]')
+
+        if not self.scales_valid(self.center_exit_scale, self.center_soft_scale):
+            raise ValueError('Invalid center scales')
+
+        self.camera = None
+        self.depth = None
+        self.depth_time = None
+        self.depth_used = False
+
+        self.marker = None
+        self.marker_time = None
+        self.state_time = None
+
+        self.q = None
+        self.last_raw = None
+        self.last_tick = time.monotonic()
+
+        self.reset_tracking()
+
+        marker_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+
+        # 마커 노드 버전에 따라 둘 중 하나로 들어옴
+        self.create_subscription(Pose, '/aruco/poses', self.marker_cb, marker_qos)
+        self.create_subscription(
+            PoseStamped, '/aruco/pose', lambda m: self.marker_cb(m.pose), marker_qos
+        )
+        self.create_subscription(CameraInfo, camera_topic, self.camera_cb, qos_profile_sensor_data)
+        self.create_subscription(Image, depth_topic, self.depth_cb, qos_profile_sensor_data)
+        self.create_subscription(XYpos, '/robot_state', self.robot_cb, qos_profile_sensor_data)
+
+        self.publisher = self.create_publisher(CMD, '/des_value', 10)
+
+        self.create_timer(self.period, self.control)
+        self.add_on_set_parameters_callback(self.on_param_change)
+
+        self.get_logger().info(
+            f'center_align started | period={self.period:.3f} s | '
+            f'target={self.target_distance:.2f} m | vmax={self.max_velocity:.2f} rad/s | '
+            f'depth_camera={self.use_depth_camera} | enabled={self.enabled}'
+        )
+
+    @staticmethod
+    def scales_valid(exit_scale, soft_scale):
+        return (
+            math.isfinite(exit_scale)
+            and math.isfinite(soft_scale)
+            and 1.0 < exit_scale < soft_scale
+        )
+
+    # ==========================================
+    # 실행 중 ros2 param set 값 바로 적용
+    # ==========================================
+    LIVE_PARAMS = (
+        'enabled', 'target_distance', 'kp', 'distance_kp', 'damping',
+        'max_velocity', 'max_acceleration', 'max_lead', 'decel',
+        'alpha_xy', 'alpha_z', 'alpha_z_depth', 'deadband_px',
+        'center_exit_scale', 'center_soft_scale', 'use_depth_camera',
+    )
+
+    def on_param_change(self, params):
+        new = {}
+        for p in params:
+            if p.name not in self.LIVE_PARAMS:
+                continue
+            v = p.value
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                v = float(v)
+                if not math.isfinite(v) or v <= 0.0:
+                    return SetParametersResult(successful=False, reason=f'{p.name} must be > 0')
+                if p.name.startswith('alpha') and v > 1.0:
+                    return SetParametersResult(successful=False, reason='alpha must be <= 1')
+            new[p.name] = v
+
+        exit_s = new.get('center_exit_scale', self.center_exit_scale)
+        soft_s = new.get('center_soft_scale', self.center_soft_scale)
+        if not self.scales_valid(exit_s, soft_s):
+            return SetParametersResult(
+                successful=False, reason='need 1 < center_exit_scale < center_soft_scale'
+            )
+
+        for name, v in new.items():
+            setattr(self, name, v)
+            self.get_logger().info(f'파라미터 변경: {name} = {v}')
+        return SetParametersResult(successful=True)
+
+    def reset_tracking(self):
+        self.target = None
+        self.velocity = np.zeros(2)
+        self.centered = False
+        self.at_distance = False
+
+    # ==========================================
+    # 콜백
+    # ==========================================
+    def camera_cb(self, msg):
+        fx, cx, tx = msg.p[0], msg.p[2], msg.p[3]
+        fy, cy = msg.p[5], msg.p[6]
+
+        if (
+            msg.width <= 0
+            or fx <= 0
+            or fy <= 0
+            or not all(math.isfinite(v) for v in (fx, cx, tx, fy, cy))
+        ):
+            self.camera = None
+            return
+
+        center_x = (msg.width - 1) / 2.0
+        self.camera = (fx, cx, tx, center_x, fy, cy, msg.width, msg.height)
+
+    def depth_cb(self, msg):
+        """[RealSense 거리] 정렬된 깊이 영상 저장 (cv_bridge 없이 numpy로 직접 변환)"""
+        try:
+            if msg.encoding == '16UC1':
+                img = np.frombuffer(msg.data, dtype='<u2' if not msg.is_bigendian else '>u2')
+                scale = 0.001
+            elif msg.encoding == '32FC1':
+                img = np.frombuffer(msg.data, dtype='<f4' if not msg.is_bigendian else '>f4')
+                scale = 1.0
+            else:
+                return
+            per_row = msg.step // img.itemsize
+            img = img.reshape(msg.height, per_row)[:, :msg.width]
+        except ValueError:
+            return
+
+        self.depth = (img, scale)
+        self.depth_time = time.monotonic()
+
+    def realsense_depth(self, raw, now):
+        """마커 중심 7x7 픽셀 깊이의 중앙값 (m). 사용할 수 없으면 None"""
+        if (
+            not self.use_depth_camera
+            or self.depth is None
+            or self.camera is None
+            or now - self.depth_time > self.timeout
+        ):
+            return None
+
+        x, y, z = raw
+        fx, cx, tx, _, fy, cy, width, height = self.camera
+        img, scale = self.depth
+
+        if img.shape != (height, width):
+            return None
+
+        u = int(round(cx + (fx * x + tx) / z))
+        v = int(round(cy + fy * y / z))
+        if not (0 <= u < width and 0 <= v < height):
+            return None
+
+        roi = img[max(0, v - 3):v + 4, max(0, u - 3):u + 4].astype(np.float64) * scale
+        valid = roi[np.isfinite(roi) & (roi > 0.10) & (roi < 3.0)]
+        if valid.size < 5:
+            return None
+
+        return float(np.median(valid))
+
+    def marker_cb(self, msg):
+        raw = (msg.position.x, msg.position.y, msg.position.z)
+
+        # 잘못된 마커 좌표 무시
+        if not all(math.isfinite(v) for v in raw) or raw[2] <= 0.0:
+            return
+
+        now = time.monotonic()
+
+        # [RealSense 거리] 마커 방향은 ArUco, 거리는 RealSense 깊이로 보정
+        rs_z = self.realsense_depth(raw, now)
+        self.depth_used = rs_z is not None
+        if rs_z is not None:
+            s = rs_z / raw[2]
+            raw = (raw[0] * s, raw[1] * s, rs_z)
+
+        alpha_z = self.alpha_z_depth if self.depth_used else self.alpha_z
+
+        timed_out = self.marker_time is None or now - self.marker_time >= self.timeout
+
+        if timed_out or self.marker is None:
+            self.marker = raw
+        else:
+            ox, oy, oz = self.marker
+            self.marker = (
+                self.alpha_xy * raw[0] + (1.0 - self.alpha_xy) * ox,
+                self.alpha_xy * raw[1] + (1.0 - self.alpha_xy) * oy,
+                alpha_z * raw[2] + (1.0 - alpha_z) * oz,
+            )
+
+        self.marker_time = now
+
+    def robot_cb(self, msg):
+        raw = np.array([msg.qpos1, msg.qpos2], dtype=float)
+
+        if not np.isfinite(raw).all():
+            return
+
+        now = time.monotonic()
+
+        if self.last_raw is None:
+            self.q = raw.copy()
+            self.get_logger().info(
+                f'시작 각도 | 아래축={math.degrees(raw[0]):.2f}도 | '
+                f'윗축={math.degrees(raw[1]):.2f}도'
+            )
+        else:
+            delta = (raw - self.last_raw + math.pi) % math.tau - math.pi
+            self.q += delta
+
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
+
+        self.last_raw = raw
+        self.state_time = now
+
+    def command_angle(self, angle):
+        if self.angle_mode == 'unsigned':
+            return angle % math.tau
+
+        if self.angle_mode == 'signed':
+            return (angle + math.pi) % math.tau - math.pi
+
+        return angle
+
+    # ==========================================
+    # 중앙 오차 ([자연 감속] 재출발도 0에서부터 연속으로)
+    # ==========================================
+    def tracking_error(self):
+        x, _, z = self.marker
+
+        if self.camera is None:
+            angle = math.atan2(x, z)
+            error = angle
+            enter = math.radians(0.4)
+            text = f'{math.degrees(angle):+.2f} deg'
+        else:
+            fx, cx, tx, center_x = self.camera[:4]
+            image_x = cx + (fx * x + tx) / z
+            error = image_x - center_x
+
+            if not math.isfinite(error):
+                return None, 0.0, False, 'invalid'
+
+            angle = math.atan2(image_x - cx, fx) - math.atan2(center_x - cx, fx)
+            enter = self.deadband_px
+            text = f'{error:+.1f} px'
+
+        # 정지 상태면 재작동 경계(2.5배)부터, 이동 중이면 정지 경계(3px)까지 0으로
+        zero_at = enter * (self.center_exit_scale if self.centered else 1.0)
+        full_at = enter * self.center_soft_scale
+
+        centered = abs(error) <= zero_at
+        gain = smooth_ramp(error, zero_at, full_at)
+
+        return angle, gain, centered, text
+
+    def distance_terms(self, distance_error):
+        band = self.distance_exit if self.at_distance else self.distance_enter
+        at_distance = abs(distance_error) <= band
+
+        # P제어 목표: 밴드 안쪽 0.5cm 지점 (경계에서 멈춰 서지 않고 확실히 안으로 들어옴)
+        effective = math.copysign(
+            max(0.0, abs(distance_error) - self.distance_hold), distance_error
+        )
+        # 거리 행 가중치: 0.5cm 이하 0 → 1.0cm 이상 1 (2행 ↔ 1행 연속 전환)
+        weight = smooth_ramp(distance_error, self.distance_hold, self.distance_enter)
+        return effective, weight, at_distance
+
+    # ==========================================
+    # 속도 → 목표각 (가속도 / 선행 오차 제한)
+    # ==========================================
+    def apply_velocity(self, desired_velocity, dt, accel):
+        if self.target is None:
+            self.target = self.q.copy()
+
+        # 두 관절 속도 비율 유지하며 최대 속도 제한
+        speed_scale = max(1.0, np.max(np.abs(desired_velocity)) / self.max_velocity)
+        desired_velocity = desired_velocity / speed_scale
+
+        # 비율 유지 가속도 제한
+        change = desired_velocity - self.velocity
+        max_change = accel * dt
+        if max_change > 0.0:
+            accel_scale = max(1.0, np.max(np.abs(change)) / max_change)
+            self.velocity += change / accel_scale
+
+        if np.max(np.abs(self.velocity)) < 1e-4 and not np.any(desired_velocity):
+            self.velocity.fill(0.0)
+
+        # 선행 오차 제한
+        lead = self.target + self.velocity * dt - self.q
+        self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
+
+    def brake(self, dt):
+        """[자연 감속] decel 감속도로 부드럽게 정지"""
+        if self.target is None:
+            self.target = self.q.copy()
+
+        if not np.any(self.velocity):
+            return
+
+        self.apply_velocity(np.zeros(2), dt, self.decel)
+
+    # ==========================================
+    # Jacobian + DLS (거리 행을 가중치로 부드럽게 켜고 끔)
+    # ==========================================
+    def track(self, angle, angle_gain, distance_effective, distance_weight, dt):
+        if self.target is None:
+            self.target = self.q.copy()
+
+        shift = self.camera[2] / self.camera[0] if self.camera else 0.0
+        jacobian = observation_jacobian(self.q[1], self.marker, shift)
+
+        # 거리 행 가중치: 거리가 맞을수록 0 → 좌우 각도만 푸는 식으로 '연속적으로' 바뀜
+        # (기존: 거리 도달 순간 2행 → 1행으로 갑자기 전환되어 속도 방향이 튐)
+        W = np.diag([1.0, distance_weight])
+        Jw = W @ jacobian
+        A = Jw @ Jw.T + self.damping**2 * np.eye(2)
+
+        rates = W @ np.array([
+            -self.kp * angle * angle_gain,
+            -self.distance_kp * distance_effective,
+        ])
+        desired_velocity = Jw.T @ np.linalg.solve(A, rates)
+
+        # [자연 감속] 남은 관절 이동량 Δq 기준으로 v <= sqrt(2·decel·|Δq|)
+        # → 속도를 올려도 목표 직전에서 일정한 감속도로 부드럽게 멈춤
+        remaining = W @ np.array([-angle * angle_gain, -distance_effective])
+        dq_left = float(np.linalg.norm(Jw.T @ np.linalg.solve(A, remaining)))
+        v_norm = float(np.linalg.norm(desired_velocity))
+        v_cap = math.sqrt(2.0 * self.decel * dq_left)
+        if v_norm > v_cap and v_norm > 1e-9:
+            desired_velocity *= v_cap / v_norm
+
+        self.apply_velocity(desired_velocity, dt, self.max_acceleration)
+
+    # ==========================================
+    # 메인 제어 루프
+    # ==========================================
+    def control(self):
+        now = time.monotonic()
+        dt = min(now - self.last_tick, 2.0 * self.period)
+        self.last_tick = now
+
+        if self.state_time is None or now - self.state_time >= self.timeout:
+            self.reset_tracking()
+            self.get_logger().warn('Waiting for fresh /robot_state', throttle_duration_sec=1.0)
+            return
+
+        detail = ''
+
+        if self.marker is None or now - self.marker_time >= self.timeout:
+            self.centered = False
+            self.at_distance = False
+            self.brake(dt)
+            status = 'marker_lost'
+
+        else:
+            angle, angle_gain, self.centered, error_text = self.tracking_error()
+
+            distance = math.hypot(*self.marker)
+            distance_error = distance - self.target_distance
+            dist_eff, dist_w, self.at_distance = self.distance_terms(distance_error)
+
+            src = 'RS' if self.depth_used else 'ArUco'
+            detail = f' | error={error_text} | distance={distance:.3f} m ({src})'
+
+            if angle is None:
+                self.brake(dt)
+                status = 'invalid_projection'
+
+            elif self.centered and self.at_distance:
+                self.brake(dt)
+                status = 'aligned'
+
+            else:
+                self.track(angle, angle_gain, dist_eff, dist_w, dt)
+                status = 'tracking_pixel' if self.camera else 'tracking_pose'
+
+        q1_des = self.command_angle(self.target[0])
+        q2_des = self.command_angle(self.target[1])
+
+        if self.enabled:
+            msg = CMD()
+            msg.q1des = float(q1_des)
+            msg.q2des = float(q2_des)
+            self.publisher.publish(msg)
+
+        self.get_logger().info(
+            f'{status}{detail} | v=[{self.velocity[0]:+.2f}, {self.velocity[1]:+.2f}] | '
+            f'q1des={q1_des:.3f} rad | q2des={q2_des:.3f} rad',
+            throttle_duration_sec=0.2,
+        )
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = None
+
+    try:
+        node = CenterAlign()
+        rclpy.spin(node)
+
+    except KeyboardInterrupt:
+        pass
+
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()
+import math
+import time
+
+import numpy as np
+import rclpy
 from geometry_msgs.msg import Pose
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data

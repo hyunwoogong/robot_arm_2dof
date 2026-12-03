@@ -36,6 +36,5 @@ source ~/ros2_ws/install/setup.bash
 ros2 param set /marker_follower enabled true     # 추종 시작 (로봇이 움직임)
 빌드 다시하기
 
-cd ~/ros2_ws
-colcon build --packages-select marker_follower
-source install/setup.bash
+유상아 카메라 킬때 이걸로 켜줘봐
+ros2 run realsense2_camera realsense2_camera_node --ros-args -p align_depth.enable:=true

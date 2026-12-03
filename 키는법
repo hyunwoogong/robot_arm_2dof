@@ -37,3 +37,7 @@ ros2 run marker_follower cv_dashboard
 
 옵션
 ros2 run marker_follower cv_dashboard --ros-args -p theta2_max_deg:=120.0 -p history_sec:=20.0
+
+
+유상아 카메라 킬때 이 명령어로 켜줘봐
+ros2 run realsense2_camera realsense2_camera_node --ros-args -p align_depth.enable:=true

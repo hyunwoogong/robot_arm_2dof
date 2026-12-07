@@ -78,10 +78,10 @@ class CenterAlign(Node):
         self.bend_max = math.radians(p('bend_max_deg', 135.0).value)
 
         # 축별 속도·가속도 제한 [q1 아래축, q2 윗축(카메라)]
-        self.max_velocity = np.array([p('max_velocity_q1', 1.5).value,
-                                      p('max_velocity_q2', 1.9).value])        # [rad/s]
-        self.max_acceleration = np.array([p('max_accel_q1', 6.0).value,
-                                          p('max_accel_q2', 6.0).value])       # [rad/s²]
+        self.max_velocity = np.array([p('max_velocity_q1', 3.0).value,
+                                      p('max_velocity_q2', 3.4).value])        # [rad/s]
+        self.max_acceleration = np.array([p('max_accel_q1', 8.0).value,
+                                          p('max_accel_q2', 8.0).value])       # [rad/s²]
         self.max_lead = p('max_lead', 0.25).value                 # [rad]
 
         # 적응형 EMA

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-center_align.py  -  마커 중앙 정렬 + 거리 유지 (간단 버전: EMA 필터 + 기구학)
+center_align.py  -  마커 중앙 정렬 + 거리 유지 (고속 거리 추종 + 좌우 와리가리 억제 버전)
 
 구독 : /aruco/poses (Pose, 카메라 좌표 마커 위치),  /robot_state (XYpos)
 발행 : /des_value (CMD)
@@ -36,9 +36,16 @@ def jacobian(q2, marker):
     dx = -right - z                                     # 카메라에서 본 마커 x 변화
     dz = -forward + x                                   # 카메라에서 본 마커 z 변화
 
-    angle_row = (z * dx - x * dz) / (x * x + z * z)     # d(atan2(x, z))
-    distance_row = -(x * right + z * forward) / math.hypot(x, y, z)
+    angle_row = (z * dx - x * dz) / (x * x + z * z)     # d(atan2(x, z)) [rad/rad]
+    distance_row = -(x * right + z * forward) / math.hypot(x, y, z)  # [m/rad]
     return np.vstack((angle_row, distance_row)) * AXIS_SIGN
+
+
+def soft_deadband(error, deadband):
+    """데드밴드 이내면 0, 벗어나면 경계부터 0에서 연속적으로 증가."""
+    if abs(error) <= deadband:
+        return 0.0
+    return math.copysign(abs(error) - deadband, error)
 
 
 class CenterAlign(Node):
@@ -48,21 +55,49 @@ class CenterAlign(Node):
         p = self.declare_parameter
         self.enabled = p('enabled', True).value
         self.target_distance = p('target_distance', 0.35).value   # [m]
-        self.kp = p('kp', 3.0).value                              # 중앙 정렬 게인
-        self.distance_kp = p('distance_kp', 2.5).value            # 거리 게인
-        self.damping = p('damping', 0.08).value                   # DLS 감쇠 (특이점 보호)
+
+        # PD 게인: distance_kp는 높여 앞뒤 반응을 살리고, D 게인으로 오버슈트·진동 제동
+        self.kp = p('kp', 2.4).value                              # 좌우 정렬 P 게인
+        self.kd = p('kd', 0.12).value                             # 좌우 정렬 D 게인 (흔들림 제동)
+        self.distance_kp = p('distance_kp', 4.0).value            # 앞뒤 거리 P 게인 (고속 유지)
+        self.distance_kd = p('distance_kd', 0.15).value           # 앞뒤 거리 D 게인
+        self.max_dist_rate = p('max_dist_rate', 0.25).value       # 최대 전후진 명령 속도 [m/s]
+        self.d_lpf = p('d_lpf', 0.25).value                       # 미분항 노이즈 필터
+
+        # 각도 우선권: 화면 중앙에서 이 각도만큼 벗어나면 전후진 속도를 절반으로 양보
+        self.angle_priority_rad = math.radians(p('angle_priority_deg', 4.0).value)
+
+        # 행별 DLS 감쇠
+        self.damping_angle = p('damping_angle', 0.12).value
+        self.damping_dist = p('damping_dist', 0.045).value
+
+        # 양쪽 끝 굽힘각 보호 (멀어서 펴질 때 bend_min / 가까워서 접힐 때 bend_max)
+        self.bend_min = math.radians(p('bend_min_deg', 10.0).value)
+        self.bend_slow = math.radians(p('bend_slow_deg', 30.0).value)
+        self.bend_max_slow = math.radians(p('bend_max_slow_deg', 115.0).value)
+        self.bend_max = math.radians(p('bend_max_deg', 135.0).value)
+
         # 축별 속도·가속도 제한 [q1 아래축, q2 윗축(카메라)]
-        #   중앙 정렬은 주로 윗축 회전으로 이루어지므로 윗축에 더 큰 여유를 줌
-        self.max_velocity = np.array([p('max_velocity_q1', 0.9).value,
-                                      p('max_velocity_q2', 1.3).value])        # [rad/s]
-        self.max_acceleration = np.array([p('max_accel_q1', 4.0).value,
-                                          p('max_accel_q2', 6.0).value])       # [rad/s²]
-        self.max_lead = p('max_lead', 0.2).value                  # 목표각-실제각 최대 [rad]
-        self.alpha_xy = p('alpha_xy', 0.6).value                 # EMA (좌우)
-        self.alpha_z = p('alpha_z', 0.35).value                    # EMA (거리)
-        self.deadband_angle = math.radians(p('deadband_deg', 0.5).value)
-        self.deadband_dist = p('deadband_dist', 0.01).value       # [m]
-        self.restart_scale = p('restart_scale', 1.5).value        # 정지 후 재출발 = 데드밴드 × 이 값
+        self.max_velocity = np.array([p('max_velocity_q1', 3.0).value,
+                                      p('max_velocity_q2', 3.4).value])        # [rad/s]
+        self.max_acceleration = np.array([p('max_accel_q1', 8.0).value,
+                                          p('max_accel_q2', 6.5).value])       # [rad/s²]
+        self.max_lead = p('max_lead', 0.25).value                 # [rad]
+
+        # 적응형 EMA
+        self.alpha_xy_min = p('alpha_xy_min', 0.20).value
+        self.alpha_xy_max = p('alpha_xy_max', 0.55).value
+        self.alpha_z_min = p('alpha_z_min', 0.15).value
+        self.alpha_z_max = p('alpha_z_max', 0.40).value
+        self.adaptive_scale = p('adaptive_scale', 0.02).value     # [m]
+
+        # q1·q2 동일 위상 LPF (두 축의 타이밍 불일치로 인한 좌우 출렁임 방지)
+        self.vel_lpf = p('vel_lpf', 0.60).value
+
+        # 독립 소프트 데드밴드
+        self.deadband_angle = math.radians(p('deadband_deg', 1.0).value)
+        self.deadband_dist = p('deadband_dist', 0.015).value      # [m]
+
         # 명령 각도 표현: continuous(연속) | unsigned(0~2π) | signed(-π~π)
         self.angle_mode = p('command_angle_mode', 'continuous').value
         if self.angle_mode not in ('continuous', 'unsigned', 'signed'):
@@ -71,14 +106,15 @@ class CenterAlign(Node):
         self.period = 0.02
         self.timeout = 0.5
 
-        self.marker = None          # EMA 필터된 마커 위치 (x, y, z)
+        self.marker = None
+        self.marker_vel = np.zeros(3)       # 필터링된 마커 속도 (D 게인용)
         self.marker_time = 0.0
-        self.q = None               # 연속 관절각 (센서 기준)
+        self.q = None
         self.last_raw = None
         self.state_time = 0.0
-        self.target = None          # 명령 관절각
+        self.target = None
+        self.desired_filt = np.zeros(2)
         self.velocity = np.zeros(2)
-        self.holding = False
 
         self.create_subscription(Pose, '/aruco/poses', self.marker_cb, 10)
         self.create_subscription(XYpos, '/robot_state', self.robot_cb, 10)
@@ -93,13 +129,25 @@ class CenterAlign(Node):
         if not np.all(np.isfinite(raw)) or raw[2] <= 0.0:
             return
         now = time.monotonic()
+        dt = now - self.marker_time
 
-        # EMA 필터: 새 값 α, 이전 값 (1-α).  오래 끊겼으면 새 값으로 시작
-        if self.marker is None or now - self.marker_time > self.timeout:
+        if self.marker is None or dt > self.timeout:
             self.marker = raw
+            self.marker_vel[:] = 0.0
         else:
-            a = np.array([self.alpha_xy, self.alpha_xy, self.alpha_z])
+            prev_marker = self.marker.copy()
+            delta = np.abs(raw - self.marker)
+            blend = np.clip(delta / self.adaptive_scale, 0.0, 1.0)
+            a_min = np.array([self.alpha_xy_min, self.alpha_xy_min, self.alpha_z_min])
+            a_max = np.array([self.alpha_xy_max, self.alpha_xy_max, self.alpha_z_max])
+            a = a_min + (a_max - a_min) * blend
             self.marker = a * raw + (1.0 - a) * self.marker
+
+            # 실제 프레임 간격(dt) 기준 속도 추정 (50Hz 루프 계단 노이즈 방지)
+            if dt > 1e-3:
+                raw_vel = (self.marker - prev_marker) / dt
+                self.marker_vel += self.d_lpf * (raw_vel - self.marker_vel)
+
         self.marker_time = now
 
     def robot_cb(self, msg):
@@ -109,7 +157,7 @@ class CenterAlign(Node):
         if self.last_raw is None:
             self.q = raw.copy()
         else:
-            self.q += (raw - self.last_raw + math.pi) % math.tau - math.pi   # 한 바퀴 경계 연속화
+            self.q += (raw - self.last_raw + math.pi) % math.tau - math.pi
         self.last_raw = raw
         self.state_time = time.monotonic()
 
@@ -118,6 +166,7 @@ class CenterAlign(Node):
         now = time.monotonic()
         if self.q is None or now - self.state_time > self.timeout:
             self.target = None
+            self.desired_filt[:] = 0.0
             self.velocity[:] = 0.0
             return
         if self.target is None:
@@ -125,34 +174,78 @@ class CenterAlign(Node):
 
         desired = np.zeros(2)
         status = 'marker_lost'
+        q2_rel = (self.q[1] - Q2_STRAIGHT + math.pi) % math.tau - math.pi
+        bend = AXIS_SIGN[1] * q2_rel
+        dist_error = 0.0
 
         if self.marker is not None and now - self.marker_time <= self.timeout:
-            x, _, z = self.marker
-            angle_error = math.atan2(x, z)                          # 화면 중앙 대비 각도
-            dist_error = float(np.linalg.norm(self.marker)) - self.target_distance
+            x, y, z = self.marker
+            vx, vy, vz = self.marker_vel
+            dist = math.hypot(x, y, z)
+            angle_error = math.atan2(x, z)
+            dist_error = dist - self.target_distance
 
-            # 데드밴드 + 히스테리시스 (정지 중엔 restart_scale 배를 넘어야 다시 움직임)
-            k = self.restart_scale if self.holding else 1.0
-            self.holding = (abs(angle_error) < k * self.deadband_angle
-                            and abs(dist_error) < k * self.deadband_dist)
+            # 각도·거리 변화율 (D 게인용)
+            d_angle = (z * vx - x * vz) / (x * x + z * z)
+            d_dist = (x * vx + y * vy + z * vz) / dist
 
-            if self.holding:
-                status = 'aligned'
+            eff_angle = soft_deadband(angle_error, self.deadband_angle)
+            eff_dist = soft_deadband(dist_error, self.deadband_dist)
+
+            # 1) 양쪽 끝 굽힘각 보호 (너무 멀어서 펴질 때 / 너무 가까워서 접힐 때)
+            limit_status = None
+            abs_bend = abs(bend)
+            if eff_dist > 0.0:
+                if abs_bend <= self.bend_min:
+                    eff_dist = 0.0
+                    limit_status = 'max_reach'
+                elif abs_bend < self.bend_slow:
+                    scale = (abs_bend - self.bend_min) / (self.bend_slow - self.bend_min)
+                    eff_dist *= scale * scale
+            elif eff_dist < 0.0:
+                if abs_bend >= self.bend_max:
+                    eff_dist = 0.0
+                    limit_status = 'min_reach'
+                elif abs_bend > self.bend_max_slow:
+                    scale = (self.bend_max - abs_bend) / (self.bend_max - self.bend_max_slow)
+                    eff_dist *= scale * scale
+
+            if eff_angle == 0.0 and eff_dist == 0.0:
+                status = limit_status if limit_status else 'aligned'
             else:
-                # 목표 변화율 → DLS 역기구학 → 관절속도
+                # 2) 좌우 정렬 PD 제어
+                if eff_angle == 0.0:
+                    angle_rate = 0.0
+                else:
+                    angle_rate = -self.kp * eff_angle - self.kd * d_angle
+
+                # 3) 전후진 PD 제어 + tanh 포화 + 각도 우선권 자동 양보
+                if eff_dist == 0.0:
+                    dist_rate = 0.0
+                else:
+                    raw_dist_rate = -self.distance_kp * eff_dist - self.distance_kd * d_dist
+                    dist_rate = self.max_dist_rate * math.tanh(raw_dist_rate / self.max_dist_rate)
+                    angle_priority = 1.0 / (1.0 + (angle_error / self.angle_priority_rad) ** 2)
+                    dist_rate *= angle_priority
+
                 J = jacobian(self.q[1], self.marker)
-                rate = np.array([-self.kp * angle_error, -self.distance_kp * dist_error])
-                desired = J.T @ np.linalg.solve(J @ J.T + self.damping ** 2 * np.eye(2), rate)
+                rate = np.array([angle_rate, dist_rate])
+                D = np.diag([self.damping_angle ** 2, self.damping_dist ** 2])
+                desired = J.T @ np.linalg.solve(J @ J.T + D, rate)
                 status = 'tracking'
 
-        # 축별 속도 제한 (두 관절 비율 유지: 가장 많이 넘친 축 기준으로 함께 축소)
-        desired /= max(1.0, np.max(np.abs(desired) / self.max_velocity))
+        # 1) 축별 속도 제한 (두 관절 비율 유지)
+        desired /= max(1.0, float(np.max(np.abs(desired) / self.max_velocity)))
 
-        # 축별 가속도 제한 → 출발·정지 모두 부드럽게 (정지 시 목표각을 되돌리지 않음)
-        change = desired - self.velocity
-        self.velocity += change / max(1.0, np.max(np.abs(change) / (self.max_acceleration * self.period)))
+        # 2) 동일 위상 명령 속도 LPF
+        self.desired_filt += self.vel_lpf * (desired - self.desired_filt)
 
-        # 목표각 적분 + 선행 오차 제한 (모터가 뒤처져도 목표가 너무 앞서가지 않게)
+        # 3) 축별 가속도 제한 (두 관절 비율 유지)
+        change = self.desired_filt - self.velocity
+        self.velocity += change / max(
+            1.0, float(np.max(np.abs(change) / (self.max_acceleration * self.period))))
+
+        # 4) 목표각 적분 + 선행 오차 제한
         lead = self.target + self.velocity * self.period - self.q
         self.target = self.q + np.clip(lead, -self.max_lead, self.max_lead)
 
@@ -162,10 +255,9 @@ class CenterAlign(Node):
             self.pub.publish(msg)
 
         self.get_logger().info(
-            f'{status} | v=[{self.velocity[0]:+.2f}, {self.velocity[1]:+.2f}] | '
-            f'q1des={self.target[0]:.3f} q2des={self.target[1]:.3f}',
+            f'{status} | bend={math.degrees(bend):+5.1f}deg | derr={dist_error:+.3f}m | '
+            f'v=[{self.velocity[0]:+.2f}, {self.velocity[1]:+.2f}]',
             throttle_duration_sec=0.5)
-
 
     def wrap(self, angle):
         """내부는 연속 각도로 계산하고, 보낼 때만 로봇이 받는 범위로 변환."""

@@ -57,7 +57,7 @@ class CenterAlign(Node):
         self.target_distance = p('target_distance', 0.35).value   # [m]
 
         # PD 게인: distance_kp는 높여 앞뒤 반응을 살리고, D 게인으로 오버슈트·진동 제동
-        self.kp = p('kp', 2.4).value                              # 좌우 정렬 P 게인
+        self.kp = p('kp', 3.4).value                              # 좌우 정렬 P 게인
         self.kd = p('kd', 0.12).value                             # 좌우 정렬 D 게인 (흔들림 제동)
         self.distance_kp = p('distance_kp', 4.0).value            # 앞뒤 거리 P 게인 (고속 유지)
         self.distance_kd = p('distance_kd', 0.15).value           # 앞뒤 거리 D 게인
@@ -214,10 +214,18 @@ class CenterAlign(Node):
                 status = limit_status if limit_status else 'aligned'
             else:
                 # 2) 좌우 정렬 PD 제어
-                if eff_angle == 0.0:
-                    angle_rate = 0.0
-                else:
-                    angle_rate = -self.kp * eff_angle - self.kd * d_angle
+                # 좌우 PD 제어: 중앙 부근 D항 부드럽게 활성화
+                t = np.clip(
+                    abs(eff_angle) / math.radians(1.0),
+                    0.0, 1.0
+                )
+
+                d_weight = t * t * (3.0 - 2.0 * t)
+
+                angle_rate = (
+                    -self.kp * eff_angle
+                    -self.kd * d_angle * d_weight
+                )
 
                 # 3) 전후진 PD 제어 + tanh 포화 + 각도 우선권 자동 양보
                 if eff_dist == 0.0:
